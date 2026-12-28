@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="lamco_output_v1">
+  <interface name="lamco_output_v1" version="1">
+    <description summary="one output for the lifetime of the client">
+      acquire creates LAMCO-1 or fails if the name is taken. Positions
+      are fractions of its current size in units of 1/65536. A contact's
+      first sample starts it. Subsequent samples move it until up.
+    </description>
+    <request name="acquire"><arg name="touch" type="uint"/></request>
+    <request name="motion">
+      <arg name="x" type="uint"/><arg name="y" type="uint"/>
+    </request>
+    <request name="contact">
+      <arg name="slot" type="uint"/>
+      <arg name="x" type="uint"/><arg name="y" type="uint"/>
+    </request>
+    <request name="up"><arg name="slot" type="uint"/></request>
+    <request name="frame"/>
+    <request name="reset"/>
+    <request name="destroy" type="destructor"/>
+  </interface>
+</protocol>
