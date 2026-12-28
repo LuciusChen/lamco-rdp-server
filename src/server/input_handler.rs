@@ -808,6 +808,9 @@ impl LamcoInputHandler {
 
         {
             let mut touch = self.touch_handler.lock().await;
+            if let Err(e) = self.session_handle.reset_touch().await {
+                warn!("Could not clear active contacts: {e}");
+            }
             touch.reset();
             debug!("Touch handler state reset");
         }
@@ -1306,6 +1309,10 @@ impl LamcoInputHandler {
                     None => {}
                 }
             }
+            session_handle
+                .commit_touch_frame()
+                .await
+                .map_err(input_injection_err)?;
         }
 
         Ok(())

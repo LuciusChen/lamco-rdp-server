@@ -1237,6 +1237,14 @@ impl LamcoRdpServer {
             Arc::clone(&client_active_flag),
         ));
 
+        // IronRDP decides which channels to offer before an on-connect
+        // capture exists. The virtual output has a known resize path.
+        let resize_virtual_output =
+            config.capture.labwc_virtual_output && output_control && config.display.allow_resize;
+        if resize_virtual_output {
+            display_handler.set_offers_display_control(true);
+        }
+
         display_handler
             .set_health_reporter(health_reporter.clone())
             .await;
@@ -1447,6 +1455,12 @@ impl LamcoRdpServer {
         let handler_builder = handler_builder
             .with_input_handler(input_handler.clone())
             .with_display_handler((*display_handler).clone())
+            .with_honor_client_desktop_size(resize_virtual_output.then_some(
+                ironrdp_server::DesktopSize {
+                    width: 3840,
+                    height: 3840,
+                },
+            ))
             .with_bitmap_codecs(codecs)
             .with_cliprdr_factory(clipboard_factory)
             .with_gfx_factory(offered_gfx_factory(config.egfx.enabled, gfx_factory))
@@ -2186,17 +2200,21 @@ async fn release_while_idle(
 
 /// Let the desktop session go while nobody's connected. Only a portal session is let go (libei,
 /// portal-token, view-only), since those are what put a sharing indicator on the desktop, and only
-/// with one output; GNOME's direct route is opened per connection already. Returns whether it was.
+/// with one output. An owned labwc output should disappear while idle as well.
 async fn release_desktop(ctx: &attach::AttachContext) -> bool {
     use crate::session::strategy::SessionType;
     let Some(session) = ctx.late_session.get() else {
         return false;
     };
     let session_type = session.session_type();
-    if !matches!(
-        session_type,
-        SessionType::Libei | SessionType::Portal | SessionType::ScreenCastOnly
-    ) {
+    let virtual_output =
+        ctx.config.capture.labwc_virtual_output && session_type == SessionType::PortalGeneric;
+    if !virtual_output
+        && !matches!(
+            session_type,
+            SessionType::Libei | SessionType::Portal | SessionType::ScreenCastOnly
+        )
+    {
         info!(
             "The {session_type} session is kept while nobody's connected: It isn't a portal session"
         );
@@ -2219,7 +2237,7 @@ async fn release_desktop(ctx: &attach::AttachContext) -> bool {
     }
     ctx.late_session.detach();
     ctx.display_handler.release_capture().await;
-    if let Err(e) = session.close_capture().await {
+    if !virtual_output && let Err(e) = session.close_capture().await {
         debug!("The desktop session didn't close: {e:#}");
     }
     crate::login::gate().show_notice(attach::starting_notice());

@@ -238,6 +238,10 @@ gnome_record_mode = "auto"
 # ignore it rather than failing.
 gnome_virtual_is_platform = false
 
+# Create and capture a separate output with the optional labwc extension.
+# See contrib/labwc. Fails closed if the compositor does not support it.
+labwc_virtual_output = false
+
 # Ext-capture handshake timeout in milliseconds
 # How long to wait for the compositor to deliver constraint events after
 # requesting an ext-image-copy-capture session. Some compositors advertise
@@ -577,9 +581,8 @@ allow_resize = true
 # Allowed resolutions (empty = any)
 # Example: ["1920x1080", "2560x1440", "3840x2160"]
 allowed_resolutions = []
-# Give a client's display scale to the desktop it's viewing. Only a GNOME 50 or
-# later virtual monitor (a headless session) can take one; on a real monitor the
-# scale is the local user's and stays as it is.
+# Apply the client's scale to a GNOME 50+ or labwc virtual output.
+# Physical monitors keep their local scale.
 dpi_aware = false
 # Frame transform applied to captured frames: "auto", "none", or an explicit
 # rotation/flip (compositor-dependent)

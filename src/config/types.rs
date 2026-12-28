@@ -307,6 +307,10 @@ pub struct CaptureProtocolConfig {
     /// only the keys it knows.
     #[serde(default)]
     pub gnome_virtual_is_platform: bool,
+
+    /// Capture only the session-owned output provided by the labwc extension.
+    #[serde(default)]
+    pub labwc_virtual_output: bool,
 }
 
 fn default_protocol_auto() -> String {
@@ -329,6 +333,7 @@ impl Default for CaptureProtocolConfig {
             handshake_timeout_ms: 5000,
             gnome_record_mode: "auto".to_string(),
             gnome_virtual_is_platform: false,
+            labwc_virtual_output: false,
         }
     }
 }
@@ -1487,7 +1492,7 @@ pub struct DisplayConfig {
 
     /// Give a client's display scale to the desktop it's viewing.
     ///
-    /// Only a GNOME 50 or later virtual monitor (a headless session) can take one.
+    /// Applies to a GNOME 50+ virtual monitor or the owned labwc output.
     /// On a real monitor the scale is the local user's, so it stays as it is. The
     /// monitor keeps the last scale asked for until a client asks for another.
     pub dpi_aware: bool,

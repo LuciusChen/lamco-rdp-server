@@ -188,6 +188,18 @@ struct ResizeRequest {
     monitors: Vec<MonitorResize>,
 }
 
+impl ResizeRequest {
+    fn single(width: u16, height: u16) -> Self {
+        Self {
+            monitors: vec![MonitorResize {
+                stream_index: 0,
+                width,
+                height,
+            }],
+        }
+    }
+}
+
 /// The newest resize request the pipeline hasn't taken yet.
 ///
 /// A client dragging a window edge sends a layout for every step, and the
@@ -1479,6 +1491,10 @@ impl LamcoDisplayHandler {
         {
             *self.wayland_observers.rebuild.session.write() = None;
         }
+        if self.config.capture.labwc_virtual_output {
+            self.attached
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
         let node = self.capture_node.load(std::sync::atomic::Ordering::Acquire);
         self.destroy_capture_stream(node).await;
         info!("Desktop capture released");
@@ -2397,6 +2413,16 @@ impl LamcoDisplayHandler {
             return Some(names);
         }
         let heads = out.heads();
+        #[cfg(feature = "portal-generic")]
+        if self.config.capture.labwc_virtual_output {
+            let name = crate::session::strategies::portal_generic::virtual_output::NAME;
+            heads.get(name).filter(|head| head.enabled)?;
+            return Some(
+                self.wayland_observers
+                    .stream_heads
+                    .get_or_init(|| vec![name.to_owned()]),
+            );
+        }
         let names: Option<Vec<String>> = self
             .stream_info()
             .iter()
@@ -3880,7 +3906,13 @@ impl LamcoDisplayHandler {
                     }
                 }
 
-                let mut latest_resize: Option<ResizeRequest> = rx.take();
+                // The client can send its size before an on-connect output appears.
+                #[cfg(feature = "wayland")]
+                let waiting = handler.config.capture.labwc_virtual_output
+                    && (!handler.is_attached() || handler.stream_heads().is_none());
+                #[cfg(not(feature = "wayland"))]
+                let waiting = false;
+                let mut latest_resize = if waiting { None } else { rx.take() };
 
                 // Mutter only reads the preferred scale when the stream's format
                 // is next negotiated, so applying one takes a recreate, at the
@@ -3890,12 +3922,24 @@ impl LamcoDisplayHandler {
                         .connection_generation
                         .load(std::sync::atomic::Ordering::SeqCst),
                 );
-                if let Some(percent) = handler.take_client_scale_request() {
-                    client_scale.want(percent);
+                // Apply scale and size in a single output configuration, even
+                // when the client changes only its scale. Never scale a real head.
+                let mut output_scale = None;
+                if !waiting && let Some(percent) = handler.take_client_scale_request() {
+                    if handler.config.capture.labwc_virtual_output
+                        && handler.config.display.allow_resize
+                    {
+                        if (100..=500).contains(&percent) {
+                            output_scale = Some(f64::from(percent) / 100.0);
+                            let size = *handler.size.read().await;
+                            latest_resize.get_or_insert_with(|| {
+                                ResizeRequest::single(size.width, size.height)
+                            });
+                        }
+                    } else {
+                        client_scale.want(percent);
+                    }
                 }
-                // Only a GNOME 50 virtual monitor can take a scale, and only its stream
-                // publishes one. On a real monitor the scale is the local user's. A new
-                // connection's stream may not have published yet, so the request waits.
                 if client_scale.is_wanted() {
                     let size = *handler.size.read().await;
                     match handler.compositor_scale() {
@@ -3982,7 +4026,9 @@ impl LamcoDisplayHandler {
                                         0,
                                     ))
                                 });
-                            if let Some(original) = original {
+                            if !self.config.capture.labwc_virtual_output
+                                && let Some(original) = original
+                            {
                                 self.wayland_observers
                                     .original_modes
                                     .lock()
@@ -3998,11 +4044,12 @@ impl LamcoDisplayHandler {
                                 ));
                                 continue;
                             }
-                            match out.request_custom_mode(
+                            match out.request_mode_and_scale(
                                 head,
                                 i32::from(monitor.width),
                                 i32::from(monitor.height),
                                 0,
+                                output_scale,
                             ) {
                                 Ok(()) => {
                                     info!(
@@ -5354,7 +5401,12 @@ impl LamcoDisplayHandler {
             // native rate. A cache hit or a failed/unavailable probe
             // both set `orientation_attempted = true` so this costs at
             // most a few iterations per connection either way.
-            if self.config.display.frame_transform == "auto" && !orientation_attempted {
+            // The labwc headless output is upright. Probing would move the
+            // pointer under an ongoing gesture on every resize.
+            if self.config.display.frame_transform == "auto"
+                && !orientation_attempted
+                && !self.config.capture.labwc_virtual_output
+            {
                 let compositor_name = self.service_registry.compositor_name().to_string();
                 match &orientation_stage {
                     OrientationCalibrationStage::Idle => {
@@ -7730,6 +7782,18 @@ impl RdpServerDisplay for LamcoDisplayHandler {
     /// the size the client asked for (MS-RDPBCGR 2.2.1.3.2) and the login gate's notice is drawn
     /// at it. The desktop's own size follows with its first frame.
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
+        if self.config.capture.labwc_virtual_output && self.config.display.allow_resize {
+            let width = client_size.width & !1;
+            let height = client_size.height;
+            let allowed = &self.config.display.allowed_resolutions;
+            if (200..=8192).contains(&width)
+                && (200..=8192).contains(&height)
+                && u32::from(width) * u32::from(height) <= 3840 * 2400
+                && (allowed.is_empty() || allowed.contains(&format!("{width}x{height}")))
+            {
+                self.resize_tx.put(ResizeRequest::single(width, height));
+            }
+        }
         if !self.is_attached() {
             if client_size.width >= 200 && client_size.height >= 200 {
                 *self.size.write().await = client_size;

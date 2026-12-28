@@ -154,9 +154,20 @@ impl OutputObserver {
         height: i32,
         refresh_mhz: i32,
     ) -> Result<()> {
+        self.request_mode_and_scale(head_name, width, height, refresh_mhz, None)
+    }
+
+    pub(crate) fn request_mode_and_scale(
+        &self,
+        head_name: &str,
+        width: i32,
+        height: i32,
+        refresh_mhz: i32,
+        scale: Option<f64>,
+    ) -> Result<()> {
         match &self.0 {
             Backend::Wlr(outputs) => {
-                outputs.request_custom_mode(head_name, width, height, refresh_mhz)
+                outputs.request_custom_mode(head_name, width, height, refresh_mhz, scale)
             }
             Backend::Kde(outputs) => outputs.request_mode(head_name, width, height, refresh_mhz),
         }
@@ -195,6 +206,7 @@ impl WlrOutputs {
         width: i32,
         height: i32,
         refresh_mhz: i32,
+        scale: Option<f64>,
     ) -> Result<()> {
         let guard = self
             .shared
@@ -262,6 +274,9 @@ impl WlrOutputs {
                 (custom_refresh, "custom")
             }
         };
+        if let Some(scale) = scale {
+            cfg_head.set_scale(scale);
+        }
         config.apply();
         self.conn
             .flush()

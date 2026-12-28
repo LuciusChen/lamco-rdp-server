@@ -349,6 +349,14 @@ pub trait SessionHandle: Send + Sync {
         Ok(())
     }
 
+    /// Send a single frame after all contacts in one RDPEI sample.
+    async fn commit_touch_frame(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn reset_touch(&self) -> Result<()> {
+        Ok(())
+    }
+
     async fn notify_touch_down(&self, _stream_id: u32, _slot: u32, _x: f64, _y: f64) -> Result<()> {
         Ok(())
     }
