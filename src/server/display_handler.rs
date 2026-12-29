@@ -3601,6 +3601,8 @@ impl LamcoDisplayHandler {
         #[cfg(feature = "wayland")]
         let mut awaiting_output_size: Option<(String, (u32, u32), std::time::Instant)> = None;
         #[cfg(feature = "wayland")]
+        let mut pending_configuration = None;
+        #[cfg(feature = "wayland")]
         let mut capture_follows_output_mode = true;
         #[cfg(feature = "wayland")]
         const CAPTURE_FOLLOW_WAIT: Duration = Duration::from_secs(3);
@@ -3936,12 +3938,16 @@ impl LamcoDisplayHandler {
                     }
                 }
 
-                // The client can send its size before an on-connect output appears.
+                // The observer destroys the configuration on its final reply.
+                // Until then a second request could reuse a stale output serial.
+                #[cfg(feature = "wayland")]
+                pending_configuration.take_if(|config| !wayland_client::Proxy::is_alive(config));
                 #[cfg(feature = "wayland")]
                 let waiting = handler.config.capture.labwc_virtual_output
                     && (!crate::login::gate().is_open()
                         || !handler.is_attached()
-                        || handler.stream_heads().is_none());
+                        || handler.stream_heads().is_none()
+                        || pending_configuration.is_some());
                 #[cfg(not(feature = "wayland"))]
                 let waiting = false;
                 let mut latest_resize = if waiting { None } else { rx.take() };
@@ -4001,6 +4007,28 @@ impl LamcoDisplayHandler {
                     }
                 }
 
+                // The last frame may still show the mode we're switching away from.
+                // Only a settled virtual output can make the whole resize redundant.
+                #[cfg(feature = "wayland")]
+                if let Some(req) = &latest_resize
+                    && handler.config.capture.labwc_virtual_output
+                    && !pending_resize
+                    && awaiting_output_size.is_none()
+                    && let [monitor] = req.monitors.as_slice()
+                    && let Some(name) = handler
+                        .stream_heads()
+                        .and_then(|heads| heads.get(monitor.stream_index))
+                    && let Some(out) = handler.wayland_observers.output.get()
+                    && out.matches_mode_and_scale(
+                        name,
+                        monitor.width.into(),
+                        monitor.height.into(),
+                        output_scale,
+                    )
+                {
+                    latest_resize = None;
+                }
+
                 if let Some(req) = latest_resize {
                     info!(
                         monitor_count = req.monitors.len(),
@@ -4040,17 +4068,6 @@ impl LamcoDisplayHandler {
                                 );
                                 continue;
                             };
-                            // A virtual output can still be switching away from this mode.
-                            if self.config.capture.labwc_virtual_output
-                                && awaiting_output_size.is_none()
-                                && output_scale.is_none()
-                                && info.current_mode.as_ref().is_some_and(|mode| {
-                                    mode.width == i32::from(monitor.width)
-                                        && mode.height == i32::from(monitor.height)
-                                })
-                            {
-                                continue;
-                            }
                             // With no known current mode the output is in a custom mode the compositor didn't
                             // announce, as Hyprland doesn't for a resolution its user configured.
                             // Its size is the one capture started at, so that is what goes back.
@@ -4094,7 +4111,10 @@ impl LamcoDisplayHandler {
                                 0,
                                 output_scale,
                             ) {
-                                Ok(()) => {
+                                Ok(configuration) => {
+                                    if self.config.capture.labwc_virtual_output {
+                                        pending_configuration = configuration;
+                                    }
                                     info!(
                                         "Drove {} output '{}' (monitor {}) to {}x{}",
                                         out.backend_name(),
@@ -4639,7 +4659,6 @@ impl LamcoDisplayHandler {
                         && f.width > 0
                         && f.height > 0
                         && last_frame_dims.is_some_and(|dims| dims != frame_dims);
-                    last_frame_dims = Some(frame_dims);
                     #[cfg(feature = "wayland")]
                     if let Some((head, target, since)) = &awaiting_output_size {
                         if frame_dims == *target {
@@ -4706,13 +4725,14 @@ impl LamcoDisplayHandler {
                                 self.restore_output_modes();
                             }
                             awaiting_output_size = None;
-                        } else if pending_resize && handler.config.capture.labwc_virtual_output {
-                            // A frame queued before the first modeset still has labwc's
-                            // default size. Advertising it would reactivate the client twice.
+                        } else if handler.config.capture.labwc_virtual_output {
+                            // An older frame can arrive after the next mode was
+                            // requested. Advertising it would reactivate the client twice.
                             cached_frame = None;
                             continue;
                         }
                     }
+                    last_frame_dims = Some(frame_dims);
                     if local_mode_change {
                         info!(
                             "Output size changed on the host to {}x{}",
@@ -8496,6 +8516,8 @@ fn transpose(data: &[u8], width: u32, height: u32, stride: u32, bpp: u32) -> (Ve
 
 #[cfg(test)]
 mod tests {
+    use ironrdp_server::autodetect::AutoDetectHandles;
+
     use super::*;
     use crate::video::{BitmapData, Rectangle};
 
@@ -8580,15 +8602,22 @@ mod tests {
                 height: 720,
             })
             .await;
-        display.begin_activation(&Default::default()).await;
-        for (width, height) in [(720, 1280), (1280, 720)] {
-            display.request_layout(
-                DisplayControlMonitorLayout::new_single_primary_monitor(width, height, None, None)
-                    .expect("valid layout"),
-            );
-        }
-        let pending = display.resize_tx.take().expect("final layout");
-        let target = &pending.monitors[0];
+        display
+            .begin_activation(&AutoDetectHandles::default())
+            .await;
+        let layout = |width, height| {
+            DisplayControlMonitorLayout::new_single_primary_monitor(width, height, None, None)
+                .expect("valid layout")
+        };
+        display.request_layout(layout(720, 1280));
+        let portrait = display.resize_tx.take().expect("portrait layout");
+        let target = &portrait.monitors[0];
+        assert_eq!((target.width, target.height), (720, 1280));
+
+        display.resize_tx.put(portrait);
+        display.request_layout(layout(1280, 720));
+        let landscape = display.resize_tx.take().expect("landscape layout");
+        let target = &landscape.monitors[0];
         assert_eq!((target.width, target.height), (1280, 720));
     }
 
@@ -8597,7 +8626,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let mut display = virtual_display();
-        let link = Default::default();
+        let link = AutoDetectHandles::default();
         let previous = display.size().await;
         let requested = DesktopSize {
             width: 1280,
@@ -8614,7 +8643,9 @@ mod tests {
 
         // A short-lived connection can end without a disconnect notification.
         display.request_initial_size(previous).await;
-        display.begin_activation(&Default::default()).await;
+        display
+            .begin_activation(&AutoDetectHandles::default())
+            .await;
         let pending = display.resize_tx.take().expect("new connection");
         assert_eq!(pending.monitors[0].width, previous.width);
     }

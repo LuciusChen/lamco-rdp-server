@@ -155,6 +155,30 @@ impl OutputObserver {
         refresh_mhz: i32,
     ) -> Result<()> {
         self.request_mode_and_scale(head_name, width, height, refresh_mhz, None)
+            .map(drop)
+    }
+
+    pub(crate) fn matches_mode_and_scale(
+        &self,
+        name: &str,
+        width: i32,
+        height: i32,
+        scale: Option<f64>,
+    ) -> bool {
+        let Backend::Wlr(outputs) = &self.0 else {
+            return false;
+        };
+        let state = outputs
+            .shared
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.heads.values().any(|head| {
+            head.info.name == name
+                && head.info.enabled
+                && head.info.current_mode.as_ref().is_some_and(|m| (m.width, m.height) == (width, height))
+                // Wayland reports scale in units of 1/256.
+                && scale.is_none_or(|wanted| head.scale.is_some_and(|actual| (actual - wanted).abs() < 1.0 / 256.0))
+        })
     }
 
     pub(crate) fn request_mode_and_scale(
@@ -164,12 +188,14 @@ impl OutputObserver {
         height: i32,
         refresh_mhz: i32,
         scale: Option<f64>,
-    ) -> Result<()> {
+    ) -> Result<Option<ZwlrOutputConfigurationV1>> {
         match &self.0 {
-            Backend::Wlr(outputs) => {
-                outputs.request_custom_mode(head_name, width, height, refresh_mhz, scale)
-            }
-            Backend::Kde(outputs) => outputs.request_mode(head_name, width, height, refresh_mhz),
+            Backend::Wlr(outputs) => outputs
+                .request_custom_mode(head_name, width, height, refresh_mhz, scale)
+                .map(Some),
+            Backend::Kde(outputs) => outputs
+                .request_mode(head_name, width, height, refresh_mhz)
+                .map(|()| None),
         }
     }
 }
@@ -207,7 +233,7 @@ impl WlrOutputs {
         height: i32,
         refresh_mhz: i32,
         scale: Option<f64>,
-    ) -> Result<()> {
+    ) -> Result<ZwlrOutputConfigurationV1> {
         let guard = self
             .shared
             .read()
@@ -284,7 +310,7 @@ impl WlrOutputs {
         info!(
             "[output_observer] requested {head_name} -> {width}x{height}@{requested_refresh}mHz ({kind} mode)"
         );
-        Ok(())
+        Ok(config)
     }
 }
 
@@ -315,6 +341,7 @@ fn pick_mode<'a>(
 struct HeadEntry {
     proxy: ZwlrOutputHeadV1,
     info: OutputHead,
+    scale: Option<f64>,
     /// mode proxy id -> mode, so `current_mode` (which references a mode object)
     /// can be resolved.
     mode_by_id: HashMap<u32, OutputMode>,
@@ -411,6 +438,7 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for OutputState {
                         HeadEntry {
                             proxy: head,
                             info: OutputHead::default(),
+                            scale: None,
                             mode_by_id: HashMap::new(),
                             mode_proxies: HashMap::new(),
                         },
@@ -459,6 +487,7 @@ impl Dispatch<ZwlrOutputHeadV1, ()> for OutputState {
             zwlr_output_head_v1::Event::Model { model } => entry.info.model = model,
             zwlr_output_head_v1::Event::Enabled { enabled } => entry.info.enabled = enabled != 0,
             zwlr_output_head_v1::Event::Position { x, y } => entry.info.position = (x, y),
+            zwlr_output_head_v1::Event::Scale { scale } => entry.scale = Some(scale),
             zwlr_output_head_v1::Event::Mode { mode } => {
                 state.mode_owner.insert(mode.id().protocol_id(), head_id);
                 entry
