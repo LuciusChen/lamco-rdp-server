@@ -779,6 +779,9 @@ pub struct LamcoDisplayHandler {
     clipboard_manager:
         Arc<RwLock<Option<Arc<tokio::sync::Mutex<crate::clipboard::ClipboardOrchestrator>>>>>,
 
+    /// Bitmap size offered before updates() identifies the connection.
+    initial_size: Option<DesktopSize>,
+
     /// Where request_layout() leaves the newest resize request. It never blocks:
     /// IronRDP calls request_layout() on the connection's task.
     resize_tx: ResizeSlot,
@@ -1306,6 +1309,7 @@ impl LamcoDisplayHandler {
             egfx_needs_init: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             input_handler: Arc::new(RwLock::new(None)),
             clipboard_manager: Arc::new(RwLock::new(None)),
+            initial_size: None,
             resize_tx,
             resize_rx: Arc::new(std::sync::Mutex::new(Some(resize_rx))),
             client_active,
@@ -1781,6 +1785,32 @@ impl LamcoDisplayHandler {
     ) {
         *self.input_handler.write().await = Some((*handler).clone());
         info!("Input handler reference set for reconnection notifications");
+    }
+
+    async fn begin_activation(&mut self, handles: &ironrdp_server::autodetect::AutoDetectHandles) {
+        // IronRDP reuses these handles on reactivation, when the client can
+        // echo a bitmap size from before the mode change.
+        let new_link = self
+            .autodetect_bandwidth_generation
+            .read()
+            .await
+            .as_ref()
+            .is_none_or(|held| !Arc::ptr_eq(held, &handles.bandwidth_generation));
+        let initial_size = self.initial_size.take();
+        if new_link {
+            self.link_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(size) = initial_size {
+                self.resize_tx
+                    .put(ResizeRequest::single(size.width, size.height));
+            }
+        }
+        self.set_autodetect_rtt_handle(Arc::clone(&handles.rtt))
+            .await;
+        self.set_autodetect_bandwidth_handle(Arc::clone(&handles.bandwidth))
+            .await;
+        self.set_autodetect_bandwidth_generation_handle(Arc::clone(&handles.bandwidth_generation))
+            .await;
     }
 
     /// Wire the shared NetworkAutoDetect RTT handle (same one the EGFX
@@ -4010,6 +4040,17 @@ impl LamcoDisplayHandler {
                                 );
                                 continue;
                             };
+                            // A virtual output can still be switching away from this mode.
+                            if self.config.capture.labwc_virtual_output
+                                && awaiting_output_size.is_none()
+                                && output_scale.is_none()
+                                && info.current_mode.as_ref().is_some_and(|mode| {
+                                    mode.width == i32::from(monitor.width)
+                                        && mode.height == i32::from(monitor.height)
+                                })
+                            {
+                                continue;
+                            }
                             // With no known current mode the output is in a custom mode the compositor didn't
                             // announce, as Hyprland doesn't for a resolution its user configured.
                             // Its size is the one capture started at, so that is what goes back.
@@ -7799,14 +7840,8 @@ impl RdpServerDisplay for LamcoDisplayHandler {
     /// the size the client asked for (MS-RDPBCGR 2.2.1.3.2) and the login gate's notice is drawn
     /// at it. The desktop's own size follows with its first frame.
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
-        use std::sync::atomic::Ordering;
-
-        // IronRDP calls this again on reactivation. The bitmap size echoed
-        // there can predate the mode change that triggered it.
-        if self.config.capture.labwc_virtual_output
-            && self.config.display.allow_resize
-            && !self.client_active.load(Ordering::Acquire)
-        {
+        self.initial_size = None;
+        if self.config.capture.labwc_virtual_output && self.config.display.allow_resize {
             let width = client_size.width & !1;
             let height = client_size.height;
             let allowed = &self.config.display.allowed_resolutions;
@@ -7815,7 +7850,7 @@ impl RdpServerDisplay for LamcoDisplayHandler {
                 && u32::from(width) * u32::from(height) <= 3840 * 2400
                 && (allowed.is_empty() || allowed.contains(&format!("{width}x{height}")))
             {
-                self.resize_tx.put(ResizeRequest::single(width, height));
+                self.initial_size = Some(DesktopSize { width, height });
             }
         }
         if !self.is_attached() {
@@ -7859,26 +7894,7 @@ impl RdpServerDisplay for LamcoDisplayHandler {
         &mut self,
         ctx: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        // The server creates fresh measurement handles for each connection and passes
-        // the same ones again after a reactivation, so adopt them on every call.
-        let new_link = self
-            .autodetect_bandwidth_generation
-            .read()
-            .await
-            .as_ref()
-            .is_none_or(|held| !Arc::ptr_eq(held, &ctx.autodetect.bandwidth_generation));
-        if new_link {
-            self.link_generation
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        self.set_autodetect_rtt_handle(Arc::clone(&ctx.autodetect.rtt))
-            .await;
-        self.set_autodetect_bandwidth_handle(Arc::clone(&ctx.autodetect.bandwidth))
-            .await;
-        self.set_autodetect_bandwidth_generation_handle(Arc::clone(
-            &ctx.autodetect.bandwidth_generation,
-        ))
-        .await;
+        self.begin_activation(&ctx.autodetect).await;
         *self.client_output_suppressed.write() = Some(Arc::clone(&ctx.display_suppressed));
         let offered_egfx = ctx.gfx_handle.is_some();
         if !offered_egfx {
@@ -8122,10 +8138,14 @@ impl RdpServerDisplay for LamcoDisplayHandler {
                 }
             }
 
-            let unchanged = self.stream_info().get(stream_index).is_some_and(|stream| {
-                stream.size.0 == u32::from(new_w) && stream.size.1 == u32::from(new_h)
-            });
-            if unchanged {
+            // For a virtual output this may be the placeholder or a frame
+            // from before a pending rotation. Compare the output mode later.
+            if !self.config.capture.labwc_virtual_output
+                && self
+                    .stream_info()
+                    .get(stream_index)
+                    .is_some_and(|stream| stream.size == (u32::from(new_w), u32::from(new_h)))
+            {
                 debug!(
                     stream_index,
                     "Requested resolution matches current, skipping this monitor"
@@ -8200,6 +8220,7 @@ impl Clone for LamcoDisplayHandler {
             egfx_needs_init: Arc::clone(&self.egfx_needs_init), // Share EGFX init state
             input_handler: Arc::clone(&self.input_handler), // Share input handler ref
             clipboard_manager: Arc::clone(&self.clipboard_manager), // Share clipboard manager ref
+            initial_size: None,
             resize_tx: self.resize_tx.clone(),
             resize_rx: Arc::clone(&self.resize_rx),
             client_active: Arc::clone(&self.client_active),
@@ -8526,10 +8547,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn reactivation_does_not_resize_the_virtual_output() {
-        use std::sync::atomic::Ordering;
-
+    fn virtual_display() -> LamcoDisplayHandler {
         use crate::compositor::{CompositorCapabilities, CompositorType, PortalCapabilities};
 
         let mut config = crate::config::Config::default();
@@ -8539,7 +8557,7 @@ mod tests {
             name: "labwc".into(),
         };
         let caps = CompositorCapabilities::new(labwc, PortalCapabilities::default(), vec![]);
-        let mut display = LamcoDisplayHandler::new_detached(
+        LamcoDisplayHandler::new_detached(
             1920,
             1080,
             None,
@@ -8548,21 +8566,55 @@ mod tests {
             Arc::new(config),
             Arc::new(ServiceRegistry::from_compositor(caps)),
             Arc::default(),
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn rotation_back_to_the_initial_size_replaces_a_pending_layout() {
+        use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
+
+        let mut display = virtual_display();
+        display
+            .request_initial_size(DesktopSize {
+                width: 1280,
+                height: 720,
+            })
+            .await;
+        display.begin_activation(&Default::default()).await;
+        for (width, height) in [(720, 1280), (1280, 720)] {
+            display.request_layout(
+                DisplayControlMonitorLayout::new_single_primary_monitor(width, height, None, None)
+                    .expect("valid layout"),
+            );
+        }
+        let pending = display.resize_tx.take().expect("final layout");
+        let target = &pending.monitors[0];
+        assert_eq!((target.width, target.height), (1280, 720));
+    }
+
+    #[tokio::test]
+    async fn only_a_new_connection_applies_the_initial_size() {
+        use std::sync::atomic::Ordering;
+
+        let mut display = virtual_display();
+        let link = Default::default();
         let previous = display.size().await;
         let requested = DesktopSize {
             width: 1280,
             height: 720,
         };
         display.request_initial_size(requested).await;
+        display.begin_activation(&link).await;
         display.client_active.store(true, Ordering::SeqCst);
         display.attached.store(true, Ordering::Release);
         display.request_initial_size(previous).await;
+        display.begin_activation(&link).await;
         let pending = display.resize_tx.take().expect("initial size");
         assert_eq!(pending.monitors[0].width, requested.width);
 
-        display.on_client_disconnect();
+        // A short-lived connection can end without a disconnect notification.
         display.request_initial_size(previous).await;
+        display.begin_activation(&Default::default()).await;
         let pending = display.resize_tx.take().expect("new connection");
         assert_eq!(pending.monitors[0].width, previous.width);
     }
