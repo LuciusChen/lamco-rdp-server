@@ -882,6 +882,17 @@ impl LamcoRdpServer {
     pub async fn new(config: Config) -> Result<Self> {
         info!("Initializing server");
         let config = Arc::new(config);
+        #[cfg(feature = "portal-generic")]
+        let virtual_output = if config.capture.labwc_virtual_output {
+            Some(
+                crate::session::strategies::portal_generic::virtual_output::VirtualOutput::start(
+                    config.input.enable_touch,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         // Which process serves the Wayland socket, so a lost capture session can later be told
         // apart from a lost compositor (bug 47).
         #[cfg(feature = "wayland")]
@@ -1504,6 +1515,8 @@ impl LamcoRdpServer {
         let portal_session = Arc::new(parking_lot::Mutex::new(None));
         let attach_failure: Arc<parking_lot::Mutex<Option<anyhow::Error>>> = Arc::default();
         let pending_attach = attach::AttachContext {
+            #[cfg(feature = "portal-generic")]
+            virtual_output,
             config: Arc::clone(&config),
             capabilities,
             service_registry,
@@ -1728,6 +1741,11 @@ impl LamcoRdpServer {
         // The desktop session is created beside the accept loop, so clients can connect while
         // its permission dialog waits; a decline or failure ends the server with its reason.
         let attach_failure = Arc::clone(&self.attach_failure);
+        #[cfg(feature = "portal-generic")]
+        let nested = self
+            .pending_attach
+            .as_ref()
+            .and_then(|ctx| ctx.virtual_output.clone());
         if let Some(pending) = self.pending_attach.take() {
             spawn_unlock_at_sign_in(
                 Arc::clone(&pending.client_active),
@@ -1787,8 +1805,19 @@ impl LamcoRdpServer {
             });
         }
 
-        let mut result =
-            crate::transport::AcceptDispatcher::run(deployment, &mut self.rdp_server).await;
+        let accept = crate::transport::AcceptDispatcher::run(deployment, &mut self.rdp_server);
+        #[cfg(feature = "portal-generic")]
+        let accept = async {
+            if let Some(output) = nested {
+                tokio::select! {
+                    result = accept => result,
+                    () = output.closed() => Err(anyhow::anyhow!("nested labwc stopped")),
+                }
+            } else {
+                accept.await
+            }
+        };
+        let mut result = accept.await;
         if let Some(failure) = attach_failure.lock().take() {
             result = Err(failure);
         }
@@ -2200,7 +2229,7 @@ async fn release_while_idle(
 
 /// Let the desktop session go while nobody's connected. Only a portal session is let go (libei,
 /// portal-token, view-only), since those are what put a sharing indicator on the desktop, and only
-/// with one output. An owned labwc output should disappear while idle as well.
+/// with one output. A nested desktop keeps its applications but releases capture.
 async fn release_desktop(ctx: &attach::AttachContext) -> bool {
     use crate::session::strategy::SessionType;
     let Some(session) = ctx.late_session.get() else {

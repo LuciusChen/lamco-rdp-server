@@ -308,7 +308,7 @@ pub struct CaptureProtocolConfig {
     #[serde(default)]
     pub gnome_virtual_is_platform: bool,
 
-    /// Capture only the session-owned output provided by the labwc extension.
+    /// Start a separate labwc desktop and capture its single Wayland output.
     #[serde(default)]
     pub labwc_virtual_output: bool,
 }

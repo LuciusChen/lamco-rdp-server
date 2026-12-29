@@ -238,8 +238,8 @@ gnome_record_mode = "auto"
 # ignore it rather than failing.
 gnome_virtual_is_platform = false
 
-# Create and capture a separate output with the optional labwc extension.
-# See contrib/labwc. Fails closed if the compositor does not support it.
+# Start a separate stock labwc desktop in a private runtime directory.
+# See contrib/labwc for the session environment and startup example.
 labwc_virtual_output = false
 
 # Ext-capture handshake timeout in milliseconds

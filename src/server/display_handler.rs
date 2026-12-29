@@ -1845,6 +1845,17 @@ impl LamcoDisplayHandler {
     /// Tell the health monitor a served client has gone, so the degradations
     /// its own channel teardown produced do not outlive it.
     pub async fn report_client_disconnected(&self) {
+        // The nested seat outlives capture. Queue the reset behind the last
+        // input sample, before the idle timer can detach the session.
+        if self.config.capture.labwc_virtual_output
+            && self.config.input.enable_touch
+            && let Some(input) = self.input_handler.read().await.as_ref()
+        {
+            let _ = input
+                .input_sender()
+                .send(super::input_handler::InputEvent::ResetTouch)
+                .await;
+        }
         if let Some(ref reporter) = *self.health_reporter.read().await {
             reporter.report(crate::health::HealthEvent::ClientDisconnected);
         }
@@ -4108,7 +4119,7 @@ impl LamcoDisplayHandler {
                                 head,
                                 i32::from(monitor.width),
                                 i32::from(monitor.height),
-                                0,
+                                self.config.capture.labwc_virtual_output.then_some(0),
                                 output_scale,
                             ) {
                                 Ok(configuration) => {

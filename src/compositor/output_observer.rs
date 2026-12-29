@@ -154,8 +154,14 @@ impl OutputObserver {
         height: i32,
         refresh_mhz: i32,
     ) -> Result<()> {
-        self.request_mode_and_scale(head_name, width, height, refresh_mhz, None)
-            .map(drop)
+        self.request_mode_and_scale(
+            head_name,
+            width,
+            height,
+            (refresh_mhz > 0).then_some(refresh_mhz),
+            None,
+        )
+        .map(drop)
     }
 
     pub(crate) fn matches_mode_and_scale(
@@ -186,7 +192,7 @@ impl OutputObserver {
         head_name: &str,
         width: i32,
         height: i32,
-        refresh_mhz: i32,
+        refresh_mhz: Option<i32>,
         scale: Option<f64>,
     ) -> Result<Option<ZwlrOutputConfigurationV1>> {
         match &self.0 {
@@ -194,7 +200,7 @@ impl OutputObserver {
                 .request_custom_mode(head_name, width, height, refresh_mhz, scale)
                 .map(Some),
             Backend::Kde(outputs) => outputs
-                .request_mode(head_name, width, height, refresh_mhz)
+                .request_mode(head_name, width, height, refresh_mhz.unwrap_or_default())
                 .map(|()| None),
         }
     }
@@ -231,7 +237,7 @@ impl WlrOutputs {
         head_name: &str,
         width: i32,
         height: i32,
-        refresh_mhz: i32,
+        refresh_mhz: Option<i32>,
         scale: Option<f64>,
     ) -> Result<ZwlrOutputConfigurationV1> {
         let guard = self
@@ -248,7 +254,7 @@ impl WlrOutputs {
             .with_context(|| format!("no output head named {head_name}"))?;
         let head = entry.proxy.clone();
         let current_refresh = entry.info.current_mode.as_ref().map(|m| m.refresh_mhz);
-        let wanted_refresh = (0 < refresh_mhz).then_some(refresh_mhz).or(current_refresh);
+        let wanted_refresh = refresh_mhz.or(current_refresh);
         let advertised = pick_mode(
             entry.mode_by_id.iter().map(|(&id, mode)| (id, mode)),
             width,
@@ -263,12 +269,13 @@ impl WlrOutputs {
         });
         drop(guard);
 
-        // A custom mode always carries a rate. The protocol lets 0 mean "any", but cosmic-comp
-        // (0.1~1792508925) panics on it in its KMS backend and takes the session down, while the same
-        // size with a rate applies.
-        let custom_refresh = wanted_refresh
-            .filter(|&r| 0 < r)
-            .unwrap_or(FALLBACK_REFRESH_MHZ);
+        // The nested Wayland backend only accepts a custom mode with an explicit
+        // zero rate. A physical output needs a real rate (COSMIC can panic on 0).
+        let custom_refresh = refresh_mhz.unwrap_or_else(|| {
+            current_refresh
+                .filter(|&r| r > 0)
+                .unwrap_or(FALLBACK_REFRESH_MHZ)
+        });
         // Once a configuration is applied the observer records its mode as the head's current one
         // itself. Hyprland announces no mode object for a custom mode, so no current-mode event
         // follows. Sway reports a custom mode applied that it didn't take, and then sends no event

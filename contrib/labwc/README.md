@@ -1,33 +1,14 @@
-# A session-owned output on labwc 0.20.3
+# A separate desktop with stock labwc
 
-This experiment extends the running desktop with a monitor named `LAMCO-1`.
-Windows on other monitors stay there. Move a window to the new output or
-open one there to use it. The local user and the RDP client share the seat,
-keyboard focus and clipboard. This provides no privacy curtain.
+Lamco starts one labwc process for the lifetime of the server. Its only
+output is `WL-1`. Windows on the login desktop stay on that desktop. Both
+sessions still run as the same Unix user and can access the same files.
 
-## Build
+Build the server with `wayland` and `portal-generic` (both enabled by
+default). Install labwc on the host. Tested with labwc and wlroots 0.20.3.
 
-Use a disposable checkout of labwc 0.20.3 with its usual build dependencies
-and wayland-scanner. From the root of this fork, with `LABWC` pointing to
-that checkout, run
-
-```sh
-sh contrib/labwc/prepare.sh "$LABWC"
-meson setup "$LABWC/build" "$LABWC"
-ninja -C "$LABWC/build" labwc
-cargo build --release --bin lamco-rdp-server
-```
-
-The script adds a Wayland global to that copy of labwc. It leaves the system
-compositor alone. Start the built compositor in a test session with
-`LABWC_ALLOW_REMOTE_OUTPUT=1` in its environment. Leave it unset elsewhere.
-Unsandboxed clients with access to that Wayland display can request the output
-and inject input. Clients with a Wayland security context are refused.
-
-## Connect
-
-Keep the existing authentication and listener settings. Merge these keys
-into the corresponding sections of the server configuration.
+Merge these settings into a **separate** server configuration. Keep the
+usual listener, certificate and authentication settings.
 
 ```toml
 [server]
@@ -47,25 +28,38 @@ dpi_aware = true
 enable_touch = true
 ```
 
-The server uses the embedded portal backend. A missing extension or a busy
-output fails the session without a desktop picker. The compositor owns the
-output until the Wayland client closes. The server keeps it for the usual
-60 seconds after disconnect to allow reconnection. A server exit releases
-it immediately.
+Run in a private runtime directory with its own session bus. For example,
+with a Wayland terminal named `foot` installed, from a shell with the
+configuration in `remote.toml`:
 
-A client that sends display layouts can change size and scale. A client
-that sends RDPEI touch frames gets a touchscreen mapped to this output.
-Pointer mode also works. Precision depends on the wheel samples the
-client sends. The fractional scrolling change works with stock labwc.
+```sh
+(
+    set -eu
+    unset WAYLAND_SOCKET DISPLAY
+    runtime=$(mktemp -d "$XDG_RUNTIME_DIR/lamco.XXXXXXXX")
+    trap 'rm -rf -- "$runtime"' EXIT
+    export XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=wayland-0
+    export XDG_CURRENT_DESKTOP=labwc:wlroots XDG_SESSION_TYPE=wayland
+    export WLR_RENDERER=pixman
+    mkdir "$runtime/labwc"
+    printf '%s\n' 'foot &' > "$runtime/labwc/autostart"
+    dbus-run-session -- lamco-rdp-server -c "$PWD/remote.toml"
+)
+```
 
-## Check
+Labwc reads its configuration from `$XDG_RUNTIME_DIR/labwc`. The server
+refuses an existing display. It checks the socket owner before attaching
+and will not fall back to a desktop picker. With the settings above,
+sign-in starts capture and a minute without a client releases it.
+Applications remain open for reconnection. Stop Lamco to end the desktop.
 
-With another output already active, connect at 1000 × 800. Switch to
-720 × 1280 at 200% and then 1280 × 720 at 100%. Check that a fullscreen
-Wayland app on `LAMCO-1` sees 360 × 640 and then 1280 × 720 logical pixels.
-Move two contacts independently and check for two touch beginnings and
-two endings. Scroll slowly on both axes and check the final stop event.
-Compare `wlr-randr` before and after the idle timeout, then reconnect.
+The parent supplies a 60 Hz frame clock and a Wayland touchscreen over a
+socket pair. It releases shared-memory buffers without reading them.
+Capture and pointer input use the existing wlroots protocols. Touch
+requires a client sending RDPEI and an application that handles touch.
 
-To opt out, remove `capture.labwc_virtual_output`, restore the previous
-input and display settings and use stock labwc.
+To check scaling, connect at 1000 × 800, request 720 × 1280 at 200%,
+then 1280 × 720 at 100%. A fullscreen Wayland application should see
+360 × 640 and then 1280 × 720 logical pixels. Check two independent
+contacts in each orientation. Disconnect with both fingers down and
+verify both are released before reconnecting.

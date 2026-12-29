@@ -34,7 +34,7 @@
 //! - Requires PipeWire running on the host
 
 pub(crate) mod virtual_output;
-use virtual_output::VirtualOutput;
+use virtual_output::{Touch, VirtualOutput};
 
 use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
@@ -108,7 +108,7 @@ pub struct PortalGenericStrategy {
     /// cursor metadata, so painting is the only way the client sees a pointer;
     /// `[cursor] mode = "hidden"` turns it off.
     paint_cursor: bool,
-    virtual_output_touch: Option<bool>,
+    virtual_output: Option<Arc<VirtualOutput>>,
 }
 
 impl PortalGenericStrategy {
@@ -116,12 +116,12 @@ impl PortalGenericStrategy {
         Self {
             target_fps,
             paint_cursor: true,
-            virtual_output_touch: None,
+            virtual_output: None,
         }
     }
 
-    pub(crate) fn with_virtual_output(mut self, touch: bool) -> Self {
-        self.virtual_output_touch = Some(touch);
+    pub(crate) fn with_virtual_output(mut self, output: Arc<VirtualOutput>) -> Self {
+        self.virtual_output = Some(output);
         self
     }
 
@@ -235,7 +235,7 @@ impl SessionStrategy for PortalGenericStrategy {
     async fn create_session(&self) -> Result<Arc<dyn SessionHandle>> {
         info!("portal-generic: Creating session with embedded portal backend");
 
-        let virtual_output_touch = self.virtual_output_touch;
+        let virtual_output = self.virtual_output.clone();
         let target_fps = self.target_fps;
         let cursor_mode = if self.paint_cursor {
             crate::session::strategy::CursorMode::Embedded
@@ -245,15 +245,19 @@ impl SessionStrategy for PortalGenericStrategy {
 
         // All Wayland and PipeWire setup is synchronous; run on blocking thread
         let (handle, wayland_stop) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let virtual_output = virtual_output_touch.map(VirtualOutput::acquire).transpose()?;
+            if let Some(output) = &virtual_output {
+                output.check_peer()?;
+            }
             // Connect to compositor and discover protocols
             let mut wayland = WaylandConnection::connect()
                 .context("Failed to connect to Wayland display")?;
             let protocols = wayland.available_protocols().clone();
-            let mut sources = wayland.state().get_sources();
+            let sources = wayland.state().get_sources();
             if virtual_output.is_some() {
-                sources.retain(|s| s.name == virtual_output::NAME);
-                anyhow::ensure!(sources.len() == 1, "labwc virtual output missing or ambiguous");
+                anyhow::ensure!(protocols.wlr_virtual_pointer && protocols.zwp_virtual_keyboard,
+                    "nested labwc requires Wayland virtual input");
+                anyhow::ensure!(sources.len() == 1 && sources[0].name == virtual_output::NAME,
+                    "expected a single nested labwc output");
             }
 
             info!(
@@ -333,7 +337,7 @@ impl SessionStrategy for PortalGenericStrategy {
             let input_config = {
                 let mut cfg = InputBackendConfig::from_env();
                 // Only override if env didn't explicitly set a preference
-                if std::env::var("XDP_GENERIC_INPUT_PROTOCOL").is_err() {
+                if virtual_output.is_some() || std::env::var("XDP_GENERIC_INPUT_PROTOCOL").is_err() {
                     cfg.preferred = xdg_desktop_portal_generic::services::input::InputProtocol::WlrVirtualInput;
                 }
                 cfg
@@ -828,40 +832,47 @@ impl SessionHandle for PortalGenericSessionWithStop {
 
     async fn notify_touch_motion(&self, stream_id: u32, slot: u32, x: f64, y: f64) -> Result<()> {
         if let Some(remote) = &self.handle.virtual_output {
-            let streams = self
+            let (width, height) = self
                 .handle
                 .streams
                 .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let stream = streams
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
                 .find(|s| s.node_id == stream_id)
+                .map(|s| (s.width, s.height))
                 .context("touch stream gone")?;
-            let (x, y) = virtual_output::position(x, y, stream.width, stream.height)?;
-            remote.output.contact(slot, x, y);
+            anyhow::ensure!(
+                width > 0 && height > 0 && x.is_finite() && y.is_finite(),
+                "invalid contact"
+            );
+            remote
+                .send(Touch::Contact(
+                    slot,
+                    x.clamp(0.0, f64::from(width - 1)),
+                    y.clamp(0.0, f64::from(height - 1)),
+                ))
+                .await?;
         }
         Ok(())
     }
 
     async fn notify_touch_up(&self, slot: u32) -> Result<()> {
         if let Some(remote) = &self.handle.virtual_output {
-            remote.output.up(slot);
+            remote.send(Touch::Up(slot)).await?;
         }
         Ok(())
     }
 
     async fn commit_touch_frame(&self) -> Result<()> {
         if let Some(remote) = &self.handle.virtual_output {
-            remote.output.frame();
-            return remote.flush();
+            remote.send(Touch::Frame).await?;
         }
         Ok(())
     }
 
     async fn reset_touch(&self) -> Result<()> {
         if let Some(remote) = &self.handle.virtual_output {
-            remote.output.reset();
-            return remote.flush();
+            remote.send(Touch::Reset).await?;
         }
         Ok(())
     }
@@ -877,7 +888,7 @@ impl SessionHandle for PortalGenericSessionWithStop {
 /// expected by the RDP server's session management layer.
 pub struct PortalGenericSessionHandle {
     session_id: String,
-    virtual_output: Option<VirtualOutput>,
+    virtual_output: Option<Arc<VirtualOutput>>,
     input_backend: Arc<Mutex<Box<dyn InputBackend>>>,
     /// Application-owned `/dev/uinput` pointer, used only on compositors that
     /// expose a virtual keyboard but no `wlr-virtual-pointer` (COSMIC). When
@@ -1192,12 +1203,6 @@ impl SessionHandle for PortalGenericSessionHandle {
             .iter()
             .find(|s| s.node_id == stream_id)
             .map_or((0, 0), |s| (s.width, s.height));
-
-        if let Some(remote) = &self.virtual_output {
-            let (x, y) = virtual_output::position(x, y, x_extent, y_extent)?;
-            remote.output.motion(x, y);
-            return remote.flush();
-        }
 
         // COSMIC: route to the kernel uinput pointer. Normalize to [0,1] within
         // the stream frame first (the device maps [0,1] onto its ABS range).

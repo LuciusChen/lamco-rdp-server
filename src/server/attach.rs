@@ -39,6 +39,9 @@ pub(super) type PortalSession = Arc<
 /// the session is lost and can be opened anew with the stored permission.
 #[derive(Clone)]
 pub(super) struct AttachContext {
+    #[cfg(feature = "portal-generic")]
+    pub virtual_output:
+        Option<Arc<crate::session::strategies::portal_generic::virtual_output::VirtualOutput>>,
     pub config: Arc<Config>,
     pub capabilities: crate::compositor::CompositorCapabilities,
     pub service_registry: Arc<ServiceRegistry>,
@@ -332,7 +335,11 @@ async fn create_session(
             Box::new(
                 crate::session::strategies::PortalGenericStrategy::new(Some(capture_pacing_fps))
                     .with_paint_cursor(cursor_mode != crate::session::strategy::CursorMode::Hidden)
-                    .with_virtual_output(config.input.enable_touch),
+                    .with_virtual_output(
+                        ctx.virtual_output
+                            .clone()
+                            .context("nested labwc unavailable")?,
+                    ),
             )
         }
     } else if config.server.view_only {
