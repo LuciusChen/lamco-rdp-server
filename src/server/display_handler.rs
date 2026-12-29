@@ -3909,7 +3909,9 @@ impl LamcoDisplayHandler {
                 // The client can send its size before an on-connect output appears.
                 #[cfg(feature = "wayland")]
                 let waiting = handler.config.capture.labwc_virtual_output
-                    && (!handler.is_attached() || handler.stream_heads().is_none());
+                    && (!crate::login::gate().is_open()
+                        || !handler.is_attached()
+                        || handler.stream_heads().is_none());
                 #[cfg(not(feature = "wayland"))]
                 let waiting = false;
                 let mut latest_resize = if waiting { None } else { rx.take() };
@@ -4522,9 +4524,19 @@ impl LamcoDisplayHandler {
                 if let Some(desktop) = frame {
                     held_desktop.insert(desktop.monitor_index, desktop);
                 }
+                // Wait for the negotiated size. A cached notice at the placeholder
+                // size won't fit the bitmap converter of a portrait client.
+                let active = handler
+                    .client_active
+                    .load(std::sync::atomic::Ordering::Acquire);
                 let size = *handler.size.read().await;
                 let (width, height) = (u32::from(size.width), u32::from(size.height));
-                let login_frame = crate::login::gate().frame(width, height, &mut login_frame_seen);
+                let login_frame = if active {
+                    crate::login::gate().frame(width, height, &mut login_frame_seen)
+                } else {
+                    login_frame_seen = 0;
+                    None
+                };
                 if login_frame.is_some() {
                     handler.show_login_pointer().await;
                 }
@@ -4653,6 +4665,11 @@ impl LamcoDisplayHandler {
                                 self.restore_output_modes();
                             }
                             awaiting_output_size = None;
+                        } else if pending_resize && handler.config.capture.labwc_virtual_output {
+                            // A frame queued before the first modeset still has labwc's
+                            // default size. Advertising it would reactivate the client twice.
+                            cached_frame = None;
+                            continue;
                         }
                     }
                     if local_mode_change {
@@ -7782,7 +7799,14 @@ impl RdpServerDisplay for LamcoDisplayHandler {
     /// the size the client asked for (MS-RDPBCGR 2.2.1.3.2) and the login gate's notice is drawn
     /// at it. The desktop's own size follows with its first frame.
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
-        if self.config.capture.labwc_virtual_output && self.config.display.allow_resize {
+        use std::sync::atomic::Ordering;
+
+        // IronRDP calls this again on reactivation. The bitmap size echoed
+        // there can predate the mode change that triggered it.
+        if self.config.capture.labwc_virtual_output
+            && self.config.display.allow_resize
+            && !self.client_active.load(Ordering::Acquire)
+        {
             let width = client_size.width & !1;
             let height = client_size.height;
             let allowed = &self.config.display.allowed_resolutions;
@@ -8009,9 +8033,15 @@ impl RdpServerDisplay for LamcoDisplayHandler {
             return;
         }
 
-        // Before login a resize would change the host's outputs for a client
-        // nobody has authenticated.
-        if !crate::login::gate().is_open() {
+        // An admitted client can rotate while labwc is creating its output.
+        // The pipeline keeps the latest layout until the desktop is ready.
+        let gate = crate::login::gate();
+        let ready = if self.config.capture.labwc_virtual_output {
+            gate.is_admitted()
+        } else {
+            gate.is_open()
+        };
+        if !ready {
             debug!("Ignoring resize request before login");
             return;
         }
@@ -8494,6 +8524,47 @@ mod tests {
             timeout + std::time::Duration::from_millis(1),
             timeout
         ));
+    }
+
+    #[tokio::test]
+    async fn reactivation_does_not_resize_the_virtual_output() {
+        use std::sync::atomic::Ordering;
+
+        use crate::compositor::{CompositorCapabilities, CompositorType, PortalCapabilities};
+
+        let mut config = crate::config::Config::default();
+        config.capture.labwc_virtual_output = true;
+        config.display.allow_resize = true;
+        let labwc = CompositorType::Wlroots {
+            name: "labwc".into(),
+        };
+        let caps = CompositorCapabilities::new(labwc, PortalCapabilities::default(), vec![]);
+        let mut display = LamcoDisplayHandler::new_detached(
+            1920,
+            1080,
+            None,
+            None,
+            None,
+            Arc::new(config),
+            Arc::new(ServiceRegistry::from_compositor(caps)),
+            Arc::default(),
+        );
+        let previous = display.size().await;
+        let requested = DesktopSize {
+            width: 1280,
+            height: 720,
+        };
+        display.request_initial_size(requested).await;
+        display.client_active.store(true, Ordering::SeqCst);
+        display.attached.store(true, Ordering::Release);
+        display.request_initial_size(previous).await;
+        let pending = display.resize_tx.take().expect("initial size");
+        assert_eq!(pending.monitors[0].width, requested.width);
+
+        display.on_client_disconnect();
+        display.request_initial_size(previous).await;
+        let pending = display.resize_tx.take().expect("new connection");
+        assert_eq!(pending.monitors[0].width, previous.width);
     }
 
     /// Bug 68: a burst of requests the pipeline can't take in time must leave
