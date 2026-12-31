@@ -318,10 +318,7 @@ async fn create_session(
         .into());
     }
 
-    let capture_pacing_fps = config
-        .video
-        .target_fps
-        .max(config.performance.adaptive_fps.max_fps);
+    let capture_pacing_fps = ctx.display_handler.frame_rate().max_fps;
     let strategy: Box<dyn crate::session::SessionStrategy> = if config.capture.labwc_virtual_output
     {
         #[cfg(not(feature = "portal-generic"))]
