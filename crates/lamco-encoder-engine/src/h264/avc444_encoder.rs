@@ -660,8 +660,15 @@ impl Avc444Encoder {
         // The encoder is built on its own thread (hardware handles are !Send).
         // spawn() blocks until construction succeeds or fails, so a failure
         // falls back to software here rather than mid-stream.
-        let thread = crate::hardware::HardwareEncoderThread::spawn_nv12(hw_config, w32, h32)
-            .map_err(EncoderError::InitFailed)?;
+        let thread = crate::hardware::HardwareEncoderThread::spawn_inner(
+            hw_config,
+            w32,
+            h32,
+            true,
+            crate::hardware::VideoCodec::H264,
+            Some(config.max_fps),
+        )
+        .map_err(EncoderError::InitFailed)?;
 
         // Full-range BT.709 at every resolution, as the software encoder does (MS-RDPEGFX
         // 3.3.8.3.1 has no resolution carve-out and clients decode with that fixed matrix).

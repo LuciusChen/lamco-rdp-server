@@ -517,10 +517,13 @@ impl Avc420Encoder {
         let height = config.height.ok_or_else(|| {
             EncoderError::InitFailed("hardware AVC420 requires known dimensions".to_string())
         })?;
-        let thread = crate::hardware::HardwareEncoderThread::spawn(
+        let thread = crate::hardware::HardwareEncoderThread::spawn_inner(
             hw_config,
             u32::from(width),
             u32::from(height),
+            false,
+            crate::hardware::VideoCodec::H264,
+            Some(config.max_fps),
         )
         .map_err(EncoderError::InitFailed)?;
         info!(

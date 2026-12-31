@@ -60,7 +60,7 @@ pub fn create_hardware_encoder(
     width: u32,
     height: u32,
 ) -> HardwareEncoderResult<Box<dyn HardwareEncoder>> {
-    create_encoder(config, width, height, false, super::VideoCodec::H264)
+    create_encoder(config, width, height, false, super::VideoCodec::H264, None)
 }
 
 /// Like [`create_hardware_encoder`], for `codec`: A backend without that
@@ -71,7 +71,7 @@ pub fn create_hardware_encoder_for(
     height: u32,
     codec: super::VideoCodec,
 ) -> HardwareEncoderResult<Box<dyn HardwareEncoder>> {
-    create_encoder(config, width, height, false, codec)
+    create_encoder(config, width, height, false, codec, None)
 }
 
 /// Like [`create_hardware_encoder`], but only accepts a backend that implements `encode_nv12`,
@@ -83,7 +83,7 @@ pub fn create_hardware_encoder_nv12(
     width: u32,
     height: u32,
 ) -> HardwareEncoderResult<Box<dyn HardwareEncoder>> {
-    create_encoder(config, width, height, true, super::VideoCodec::H264)
+    create_encoder(config, width, height, true, super::VideoCodec::H264, None)
 }
 
 /// GPU vendors that decide which encoder backend suits a machine best.
@@ -196,12 +196,13 @@ fn usable(
     Some(encoder)
 }
 
-fn create_encoder(
+pub(super) fn create_encoder(
     config: &HardwareEncodingConfig,
     width: u32,
     height: u32,
     need_nv12: bool,
     codec: super::VideoCodec,
+    _max_fps: Option<f32>,
 ) -> HardwareEncoderResult<Box<dyn HardwareEncoder>> {
     // Check compile-time feature availability
     #[cfg(not(any(feature = "vaapi", feature = "nvenc", feature = "vulkan-video")))]
@@ -260,7 +261,10 @@ fn create_encoder(
             },
             #[cfg(feature = "vaapi")]
             "vaapi" => match try_vaapi(config, width, height, preset, codec) {
-                Ok(encoder) => {
+                Ok(mut encoder) => {
+                    if let Some(fps) = _max_fps {
+                        encoder.set_frame_rate(fps);
+                    }
                     if let Some(e) = usable(encoder, need_nv12, "VA-API", &mut errors) {
                         return Ok(e);
                     }
@@ -305,7 +309,7 @@ fn try_vaapi(
     height: u32,
     preset: QualityPreset,
     codec: super::VideoCodec,
-) -> HardwareEncoderResult<Box<dyn HardwareEncoder>> {
+) -> HardwareEncoderResult<Box<VaapiEncoder>> {
     if !config.vaapi_device_is_auto() {
         return try_vaapi_on(config, width, height, preset, codec);
     }
@@ -333,7 +337,7 @@ fn try_vaapi_on(
     height: u32,
     preset: QualityPreset,
     codec: super::VideoCodec,
-) -> HardwareEncoderResult<Box<dyn HardwareEncoder>> {
+) -> HardwareEncoderResult<Box<VaapiEncoder>> {
     info!(
         "Attempting VA-API encoder: {}x{}, device={:?}",
         width, height, config.vaapi_device
