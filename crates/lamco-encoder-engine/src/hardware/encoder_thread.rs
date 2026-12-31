@@ -12,7 +12,6 @@
 
 use std::sync::mpsc;
 
-use super::create_hardware_encoder_nv12;
 use crate::{
     backend::{Backend, BackendInfo, Bitstream, EncodeParams, Input, LatencyClass, no_import},
     config::HardwareEncodingConfig,
@@ -106,7 +105,7 @@ impl HardwareEncoderThread {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
-        Self::spawn_inner(hw_config, width, height, false, super::VideoCodec::H264)
+        Self::spawn_for(hw_config, width, height, super::VideoCodec::H264)
     }
 
     /// Like [`spawn`](Self::spawn) for `codec`.
@@ -116,7 +115,7 @@ impl HardwareEncoderThread {
         height: u32,
         codec: super::VideoCodec,
     ) -> Result<Self, String> {
-        Self::spawn_inner(hw_config, width, height, false, codec)
+        Self::spawn_inner(hw_config, width, height, false, codec, None)
     }
 
     /// Like [`spawn`](Self::spawn) for callers that feed pre-formed NV12 (hardware AVC444): only a
@@ -126,15 +125,23 @@ impl HardwareEncoderThread {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
-        Self::spawn_inner(hw_config, width, height, true, super::VideoCodec::H264)
+        Self::spawn_inner(
+            hw_config,
+            width,
+            height,
+            true,
+            super::VideoCodec::H264,
+            None,
+        )
     }
 
-    fn spawn_inner(
+    pub(crate) fn spawn_inner(
         hw_config: &HardwareEncodingConfig,
         width: u32,
         height: u32,
         need_nv12: bool,
         codec: super::VideoCodec,
+        max_fps: Option<f32>,
     ) -> Result<Self, String> {
         let thread_config = hw_config.clone();
         let (request_tx, request_rx) = mpsc::channel::<Request>();
@@ -150,11 +157,9 @@ impl HardwareEncoderThread {
         let thread = std::thread::Builder::new()
             .name("lamco-hw-encoder".to_string())
             .spawn(move || {
-                let created = if need_nv12 {
-                    create_hardware_encoder_nv12(&thread_config, width, height)
-                } else {
-                    super::create_hardware_encoder_for(&thread_config, width, height, codec)
-                };
+                let created = super::factory::create_encoder(
+                    &thread_config, width, height, need_nv12, codec, max_fps,
+                );
                 let mut encoder = match created {
                     Ok(enc) => {
                         let _ = init_tx.send(Ok((

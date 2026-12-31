@@ -154,10 +154,10 @@ fn to_packed_header_buffer(nal_unit_bytes: &[u8]) -> Vec<u8> {
 pub(super) fn build_sps_nal(
     profile_idc: u8,
     level_idc: u8,
-    mb_width: u16,
-    mb_height: u16,
+    (mb_width, mb_height): (u16, u16),
     width: u32,
     height: u32,
+    frame_rate: u16,
     color: &ColorSpaceConfig,
 ) -> Vec<u8> {
     let mut bw = BitWriter::new();
@@ -206,7 +206,7 @@ pub(super) fn build_sps_nal(
     }
 
     bw.write_bit(1); // vui_parameters_present_flag
-    write_vui_parameters(&mut bw, color);
+    write_vui_parameters(&mut bw, color, frame_rate);
 
     bw.rbsp_trailing_bits();
 
@@ -215,7 +215,7 @@ pub(super) fn build_sps_nal(
     to_packed_header_buffer(&nal_unit)
 }
 
-fn write_vui_parameters(bw: &mut BitWriter, color: &ColorSpaceConfig) {
+fn write_vui_parameters(bw: &mut BitWriter, color: &ColorSpaceConfig, frame_rate: u16) {
     bw.write_bit(0); // aspect_ratio_info_present_flag
     bw.write_bit(0); // overscan_info_present_flag
 
@@ -231,7 +231,7 @@ fn write_vui_parameters(bw: &mut BitWriter, color: &ColorSpaceConfig) {
 
     bw.write_bit(1); // timing_info_present_flag
     bw.write_bits(1, 32); // num_units_in_tick
-    bw.write_bits(60, 32); // time_scale (2x frame rate per spec convention, 30fps)
+    bw.write_bits(2 * u32::from(frame_rate), 32); // time_scale
     bw.write_bit(0); // fixed_frame_rate_flag
 
     bw.write_bit(0); // nal_hrd_parameters_present_flag
@@ -350,15 +350,36 @@ mod tests {
     use super::*;
     use crate::h264::color_space::ColorSpaceConfig;
 
+    fn bit_string(bytes: &[u8]) -> String {
+        bytes
+            .iter()
+            .flat_map(|b| {
+                (0..8)
+                    .rev()
+                    .map(move |i| if b >> i & 1 == 1 { '1' } else { '0' })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vui_uses_two_ticks_per_frame() {
+        let mut bw = BitWriter::new();
+        write_vui_parameters(&mut bw, &ColorSpaceConfig::BT709_FULL, 45);
+        let (bytes, _) = bw.finish_unaligned();
+        // Timing follows the 32 bits of colour fields and two presence flags.
+        let bits = bit_string(&bytes);
+        assert_eq!(&bits[34..98], format!("{:032b}{:032b}", 1, 90));
+    }
+
     #[test]
     fn sps_starts_with_start_code_and_sps_nal_header() {
         let nal = build_sps_nal(
             PROFILE_IDC_HIGH,
             31,
-            80,
-            50,
+            (80, 50),
             1280,
             800,
+            30,
             &ColorSpaceConfig::OPENH264_COMPATIBLE,
         );
         assert_eq!(&nal[0..5], &[0x00, 0x00, 0x00, 0x01, 0x67]);
@@ -376,10 +397,10 @@ mod tests {
         let nal = build_sps_nal(
             PROFILE_IDC_HIGH,
             31,
-            80,
-            50,
+            (80, 50),
             1280,
             800,
+            30,
             &ColorSpaceConfig::OPENH264_COMPATIBLE,
         );
         // Not a structural assertion (would need a bit reader to verify the
@@ -393,20 +414,13 @@ mod tests {
         let nal = build_sps_nal(
             PROFILE_IDC_HIGH,
             31,
-            80,
-            50,
+            (80, 50),
             1280,
             800,
+            30,
             &ColorSpaceConfig::OPENH264_COMPATIBLE,
         );
-        let bits: String = nal[5..]
-            .iter()
-            .flat_map(|b| {
-                (0..8)
-                    .rev()
-                    .map(move |i| if b >> i & 1 == 1 { '1' } else { '0' })
-            })
-            .collect();
+        let bits = bit_string(&nal[5..]);
         let rbsp = bits.trim_end_matches('0').strip_suffix('1').unwrap();
         // bitstream_restriction_flag, motion_vectors_over_pic_boundaries_flag,
         // ue(2), ue(1), ue(16), ue(16), max_num_reorder_frames ue(0),
@@ -416,14 +430,7 @@ mod tests {
 
     /// The bits after a packed header's start code, the padding cut off.
     fn bits_after_start_code(packed: &[u8], length: u32) -> String {
-        let bits: String = packed[4..]
-            .iter()
-            .flat_map(|b| {
-                (0..8)
-                    .rev()
-                    .map(move |i| if b >> i & 1 == 1 { '1' } else { '0' })
-            })
-            .collect();
+        let bits = bit_string(&packed[4..]);
         bits[..(length as usize - 32)].to_string()
     }
 

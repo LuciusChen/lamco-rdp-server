@@ -55,7 +55,10 @@ use super::{
     EncodeTimer, H264Frame, HardwareEncoder, HardwareEncoderError, HardwareEncoderResult,
     HardwareEncoderStats, QualityPreset, VideoCodec, error::VaapiError, nv12::bgra_to_nv12_into,
 };
-use crate::{config::HardwareEncodingConfig, h264::color_space::ColorSpaceConfig};
+use crate::{
+    config::HardwareEncodingConfig,
+    h264::{ColorSpaceConfig, EncoderConfig, H264Level},
+};
 
 mod h264_headers;
 mod import;
@@ -174,6 +177,8 @@ pub struct VaapiEncoder {
     width: u32,
     height: u32,
 
+    frame_rate: u16,
+
     /// Quality preset
     preset: QualityPreset,
 
@@ -267,6 +272,12 @@ fn copy_nv12(
         }
     }
     Ok(())
+}
+
+fn h264_level(width: u32, height: u32, frame_rate: u16) -> u8 {
+    // Keep the existing level floor for the bitrate presets on small desktops.
+    H264Level::for_config(width as u16, height as u16, f32::from(frame_rate)).max(H264Level::L3_0)
+        as u8
 }
 
 /// What the driver offers for an encode config attribute of `profile`, as
@@ -629,6 +640,7 @@ impl VaapiEncoder {
             width,
             height,
             preset,
+            frame_rate: EncoderConfig::default().max_fps as u16,
             frame_count: 0,
             idr_base_frame_count: 0,
             idr_pic_id_counter: 0,
@@ -980,11 +992,11 @@ impl VaapiEncoder {
     ) -> HardwareEncoderResult<()> {
         let sps_nal = h264_headers::build_sps_nal(
             self.profile_idc,
-            self.get_h264_level(),
-            mb_width,
-            mb_height,
+            h264_level(self.width, self.height, self.frame_rate),
+            (mb_width, mb_height),
             self.width,
             self.height,
+            self.frame_rate,
             &self.color_space,
         );
         let pps_nal = h264_headers::build_pps_nal(self.profile_idc, self.pic_init_qp());
@@ -1030,23 +1042,11 @@ impl VaapiEncoder {
         Ok(())
     }
 
-    fn get_h264_level(&self) -> u8 {
-        let macroblocks = (self.width / 16) * (self.height / 16);
-        let macroblocks_per_sec = macroblocks * 30; // Assume 30fps
-
-        // Select level based on macroblock count and rate
-        if macroblocks_per_sec <= 40500 {
-            30 // Level 3.0 - up to 720p30
-        } else if macroblocks_per_sec <= 108000 {
-            31 // Level 3.1 - up to 720p60 or 1080p30
-        } else if macroblocks_per_sec <= 245760 {
-            40 // Level 4.0 - up to 1080p30
-        } else if macroblocks_per_sec <= 589824 {
-            41 // Level 4.1 - up to 1080p60
-        } else if macroblocks_per_sec <= 983040 {
-            50 // Level 5.0 - up to 1080p120 or 4K30
-        } else {
-            51 // Level 5.1 - up to 4K60
+    pub(super) fn set_frame_rate(&mut self, fps: f32) {
+        // The stream cap is in whole frames. Round up for fractional callers so
+        // the level covers the requested rate.
+        if fps.is_finite() && fps > 0.0 {
+            self.frame_rate = fps.ceil() as u16;
         }
     }
 
@@ -1158,9 +1158,8 @@ impl VaapiEncoder {
         );
         buffers.push(BufferType::EncMiscParameter(EncMiscParameter::HRD(hrd)));
 
-        // Framerate: 30 fps, the denominator written out in the top half. va.h
-        // reads a zero denominator as one, but not every driver does.
-        let fr = EncMiscParameterFrameRate::new((1 << 16) | 0x1e, 0); // 30 over 1
+        // Write the denominator explicitly. Not every driver treats zero as one.
+        let fr = EncMiscParameterFrameRate::new((1 << 16) | u32::from(self.frame_rate), 0);
         buffers.push(BufferType::EncMiscParameter(EncMiscParameter::FrameRate(
             fr,
         )));
@@ -1401,29 +1400,29 @@ impl VaapiEncoder {
         );
 
         EncSequenceParameterBufferH264::new(
-            0,                     // seq_parameter_set_id
-            self.get_h264_level(), // level_idc
-            INTRA_PERIOD_HINT,     // intra_period
-            INTRA_PERIOD_HINT,     // intra_idr_period
-            1,                     // ip_period
-            self.bitrate_bps,      // bits_per_second
-            1,                     // max_num_ref_frames
-            mb_width,              // picture_width_in_mbs
-            mb_height,             // picture_height_in_mbs
+            0,                                                    // seq_parameter_set_id
+            h264_level(self.width, self.height, self.frame_rate), // level_idc
+            INTRA_PERIOD_HINT,                                    // intra_period
+            INTRA_PERIOD_HINT,                                    // intra_idr_period
+            1,                                                    // ip_period
+            self.bitrate_bps,                                     // bits_per_second
+            1,                                                    // max_num_ref_frames
+            mb_width,                                             // picture_width_in_mbs
+            mb_height,                                            // picture_height_in_mbs
             &seq_fields,
-            0,                // bit_depth_luma_minus8
-            0,                // bit_depth_chroma_minus8
-            0,                // num_ref_frames_in_pic_order_cnt_cycle
-            0,                // offset_for_non_ref_pic
-            0,                // offset_for_top_to_bottom_field
-            [0; 256],         // offset_for_ref_frame
-            None,             // frame_crop
-            Some(vui_fields), // vui_fields
-            0,                // aspect_ratio_idc
-            1,                // sar_width
-            1,                // sar_height
-            1,                // num_units_in_tick
-            30,               // time_scale (30 fps)
+            0,                              // bit_depth_luma_minus8
+            0,                              // bit_depth_chroma_minus8
+            0,                              // num_ref_frames_in_pic_order_cnt_cycle
+            0,                              // offset_for_non_ref_pic
+            0,                              // offset_for_top_to_bottom_field
+            [0; 256],                       // offset_for_ref_frame
+            None,                           // frame_crop
+            Some(vui_fields),               // vui_fields
+            0,                              // aspect_ratio_idc
+            1,                              // sar_width
+            1,                              // sar_height
+            1,                              // num_units_in_tick
+            2 * u32::from(self.frame_rate), // time_scale
         )
     }
 
@@ -1616,6 +1615,15 @@ mod tests {
             assert!(copy_nv12(&[0; 24], &mut dst, 4, 4, pitches, offsets).is_err());
         }
         assert!(copy_nv12(&[0; 23], &mut dst, 4, 4, [4; 2], [0, 16]).is_err());
+    }
+
+    #[test]
+    fn level_covers_picture_size_and_stream_rate() {
+        assert_eq!(h264_level(640, 480, 15), 30);
+        assert_eq!(h264_level(1920, 1088, 30), 40);
+        assert_eq!(h264_level(1920, 1088, 60), 42);
+        assert_eq!(h264_level(2208, 1184, 30), 50);
+        assert_eq!(h264_level(2208, 1184, 60), 51);
     }
 
     /// Mesa needs the slice header packed (bug 39); Intel's iHD writes its
