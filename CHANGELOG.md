@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- VA-API uploads respect the driver’s row strides and plane offsets, fixing distorted pictures on padded surfaces.
 - Direct Wayland capture skips queued pictures when the encoder falls behind and passes the
   compositor's damage rectangles to the encoder on consecutive frames.
 - EGFX uses the configured stream rate when estimating how many frames fit in a round trip.
