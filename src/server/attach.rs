@@ -343,14 +343,6 @@ async fn create_session(
             capabilities.compositor,
         );
 
-        // Capture-request pacing ceiling for the portal-generic strategy: the higher of the two
-        // fps knobs the GUI exposes, so capture pacing never becomes the bottleneck below
-        // whichever one the downstream frame-rate regulation actually wants to use.
-        let capture_pacing_fps = config
-            .video
-            .target_fps
-            .max(config.performance.adaptive_fps.max_fps);
-
         let configured_record_mode = crate::mutter::session_manager::RecordMode::from_config(
             &config.capture.gnome_record_mode,
         );
@@ -374,7 +366,7 @@ async fn create_session(
             config.input.keyboard_layout.clone(),
         )
         .with_input_protocol(prefers_libei)
-        .with_capture_pacing_fps(capture_pacing_fps)
+        .with_capture_pacing_fps(ctx.display_handler.frame_rate().max_fps)
         .with_record_mode(record_mode)
         .with_virtual_is_platform(config.capture.gnome_virtual_is_platform)
         .with_touch(config.input.enable_touch)

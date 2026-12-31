@@ -210,6 +210,7 @@ pub struct AdaptiveFpsController {
     activity_level: ActivityLevel,
     damage_history: VecDeque<DamageRatio>,
     last_frame_time: Instant,
+    frame_budget: f64,
     /// For ramp smoothing between activity levels
     frames_at_level: usize,
     stats: AdaptiveFpsStats,
@@ -241,6 +242,7 @@ impl AdaptiveFpsController {
             activity_level: ActivityLevel::High, // Start assuming activity
             damage_history: VecDeque::with_capacity(config.history_size),
             last_frame_time: Instant::now(),
+            frame_budget: 1.0,
             frames_at_level: 0,
             stats: AdaptiveFpsStats::default(),
             health_ceiling: None,
@@ -324,27 +326,22 @@ impl AdaptiveFpsController {
     }
 
     pub fn should_capture_frame(&mut self) -> bool {
-        if !self.config.enabled {
-            // When disabled, always capture at max FPS timing
-            let frame_interval = Duration::from_secs_f32(1.0 / self.config.max_fps as f32);
-            let elapsed = self.last_frame_time.elapsed();
-            if elapsed >= frame_interval {
-                self.last_frame_time = Instant::now();
-                return true;
-            }
+        self.take_frame(Instant::now())
+    }
+
+    fn take_frame(&mut self, now: Instant) -> bool {
+        // A refresh rarely lands exactly on the deadline. Carry the fraction
+        // into the next interval, but never bank a burst longer than two frames.
+        let elapsed = now.duration_since(self.last_frame_time);
+        self.last_frame_time = now;
+        let earned = elapsed.as_secs_f64() * f64::from(self.current_fps());
+        self.frame_budget = (self.frame_budget + earned).min(2.0);
+        if self.frame_budget < 1.0 {
+            self.stats.frames_skipped += 1;
             return false;
         }
-
-        let frame_interval = Duration::from_secs_f32(1.0 / self.current_fps as f32);
-        let elapsed = self.last_frame_time.elapsed();
-
-        if elapsed >= frame_interval {
-            self.last_frame_time = Instant::now();
-            true
-        } else {
-            self.stats.frames_skipped += 1;
-            false
-        }
+        self.frame_budget -= 1.0;
+        true
     }
 
     pub fn current_fps(&self) -> u32 {
@@ -462,6 +459,27 @@ impl std::cmp::Ord for ActivityLevel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_60_hz_source_can_deliver_45_fps_in_both_modes() {
+        for enabled in [false, true] {
+            let mut controller = AdaptiveFpsController::new(AdaptiveFpsConfig {
+                enabled,
+                max_fps: 45,
+                ..Default::default()
+            });
+            let start = controller.last_frame_time;
+            let sent = (0..60)
+                .filter(|i| controller.take_frame(start + Duration::from_nanos(i * 16_666_667)))
+                .count();
+            assert_eq!(sent, 45);
+
+            let later = start + Duration::from_secs(10);
+            assert!(controller.take_frame(later));
+            assert!(controller.take_frame(later));
+            assert!(!controller.take_frame(later));
+        }
+    }
 
     #[test]
     fn test_default_config() {

@@ -454,60 +454,6 @@ impl VideoEncoder {
     }
 }
 
-/// Frame rate regulator using token bucket algorithm
-///
-/// Ensures smooth video delivery by limiting frame rate to target FPS.
-/// Uses token bucket to allow brief bursts while maintaining average rate.
-struct FrameRateRegulator {
-    /// Target frames per second
-    target_fps: u32,
-    /// Interval between frames
-    #[expect(dead_code, reason = "used in debug logging and rate calculation")]
-    frame_interval: std::time::Duration,
-    /// Last frame send time
-    last_frame_time: Instant,
-    /// Token budget for burst handling (allows brief spikes)
-    token_budget: f32,
-    /// Maximum tokens that can accumulate
-    max_tokens: f32,
-}
-
-impl FrameRateRegulator {
-    fn new(target_fps: u32) -> Self {
-        Self {
-            target_fps,
-            frame_interval: std::time::Duration::from_micros(1_000_000 / target_fps as u64),
-            last_frame_time: Instant::now(),
-            token_budget: 1.0,
-            max_tokens: 2.0, // Allow 2-frame burst
-        }
-    }
-
-    /// Check if a frame should be sent based on rate limiting
-    /// Returns true if frame should be sent, false if it should be dropped
-    fn should_send_frame(&mut self) -> bool {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_frame_time);
-
-        // CRITICAL: Update last_frame_time on EVERY call, not just when sending
-        // Otherwise dropped frames cause time to accumulate and earn too many tokens
-        self.last_frame_time = now;
-
-        // Add tokens based on elapsed time
-        let tokens_earned = elapsed.as_secs_f32() * self.target_fps as f32;
-        self.token_budget = (self.token_budget + tokens_earned).min(self.max_tokens);
-
-        // Check if we have budget to send this frame
-        if self.token_budget >= 1.0 {
-            self.token_budget -= 1.0;
-            true
-        } else {
-            // Drop frame - too fast
-            false
-        }
-    }
-}
-
 /// Wayland client observers, wired in after construction via
 /// `set_wayland_observers`. Each is present only when the compositor exposes
 /// the matching protocol.
@@ -1181,17 +1127,36 @@ async fn send_frame_without_h264(
 }
 
 impl LamcoDisplayHandler {
-    /// The frame rate to ask the compositor for: the most the pipeline ever
-    /// encodes in a second. Asking for more only has it deliver frames that are
-    /// mapped, copied and then dropped (COSMIC and wlroots stream every refresh
-    /// whether or not anything changed).
-    fn stream_fps(config: &crate::config::Config) -> u32 {
-        if config.performance.adaptive_fps.enabled {
-            config.performance.adaptive_fps.max_fps
+    /// Ask capture, encoding and rate control for the same ceiling. Without
+    /// activity information the configured fixed rate applies throughout.
+    pub(super) fn frame_rate(&self) -> crate::performance::AdaptiveFpsConfig {
+        Self::frame_rate_for(
+            &self.config,
+            self.service_registry.should_enable_adaptive_fps(),
+        )
+    }
+
+    fn frame_rate_for(
+        config: &crate::config::Config,
+        adaptive_available: bool,
+    ) -> crate::performance::AdaptiveFpsConfig {
+        let settings = &config.performance.adaptive_fps;
+        let enabled = settings.enabled && adaptive_available;
+        let max_fps = if enabled {
+            settings.max_fps
         } else {
             config.video.target_fps
         }
-        .max(1)
+        .max(1);
+        crate::performance::AdaptiveFpsConfig {
+            enabled,
+            min_fps: settings.min_fps.clamp(1, max_fps),
+            max_fps,
+            high_activity_threshold: settings.high_activity_threshold,
+            medium_activity_threshold: settings.medium_activity_threshold,
+            low_activity_threshold: settings.low_activity_threshold,
+            ..Default::default()
+        }
     }
 
     /// A display handler with no capture yet: The server is built, and its listener can open,
@@ -1383,7 +1348,7 @@ impl LamcoDisplayHandler {
             .store(use_dmabuf, std::sync::atomic::Ordering::Release);
 
         if !direct {
-            let stream_fps = Self::stream_fps(&self.config);
+            let stream_fps = self.frame_rate().max_fps;
             for (idx, stream) in streams.iter().enumerate() {
                 let config = lamco_pipewire::StreamConfig {
                     // By serial where the portal gave one: see StreamConfig::target_serial.
@@ -2088,7 +2053,7 @@ impl LamcoDisplayHandler {
             name: "monitor-0".to_string(),
             width,
             height,
-            framerate: Self::stream_fps(&self.config),
+            framerate: self.frame_rate().max_fps,
             use_dmabuf: self.use_dmabuf(),
             buffer_count: 3,
             preferred_format: Some(lamco_pipewire::PixelFormat::BGRx),
@@ -3120,44 +3085,13 @@ impl LamcoDisplayHandler {
 
         info!(node_id, "🎬 Starting display update pipeline task");
 
-        // Detect if the compositor's display GPU is virgl (virtio-gpu with
-        // GL acceleration). virgl produces 180-rotated MemFd buffers via KDE's
-        // portal because KWin's grabTexture() mishandles the GL Y-axis convention.
-        //
-        // Two detection paths:
-        // 1. Capability system's GpuInfo (from glxinfo — may report llvmpipe
-        //    if the server process forces software rendering)
-        // 2. sysfs DRM driver check (env-independent, checks the actual
-        //    display GPU by finding cards with connected outputs)
-        // === ADAPTIVE FPS CONTROLLER (Premium Feature) ===
-        // Dynamically adjusts frame rate based on screen activity:
-        // - Static screen: 5 FPS (saves CPU/bandwidth)
-        // - Low activity (typing): 15 FPS
-        // - Medium activity (scrolling): 20 FPS
-        // - High activity (video): 30 FPS
-        //
-        // SERVICE-AWARE: Only enable when damage tracking service is available
-        // (without it, adaptive FPS has no activity detection signal)
-        let service_supports_adaptive_fps = self.service_registry.should_enable_adaptive_fps();
-        let adaptive_fps_enabled =
-            self.config.performance.adaptive_fps.enabled && service_supports_adaptive_fps;
-        if self.config.performance.adaptive_fps.enabled && !service_supports_adaptive_fps {
-            info!("⚠️ Adaptive FPS disabled: damage tracking service unavailable");
+        let frame_rate = self.frame_rate();
+        let adaptive_fps_enabled = frame_rate.enabled;
+        let stream_fps = frame_rate.max_fps;
+        if self.config.performance.adaptive_fps.enabled && !adaptive_fps_enabled {
+            info!("Adaptive FPS disabled: damage tracking service unavailable");
         }
-        let adaptive_fps_config = crate::performance::AdaptiveFpsConfig {
-            enabled: adaptive_fps_enabled,
-            min_fps: self.config.performance.adaptive_fps.min_fps,
-            max_fps: self.config.performance.adaptive_fps.max_fps,
-            high_activity_threshold: self.config.performance.adaptive_fps.high_activity_threshold,
-            medium_activity_threshold: self
-                .config
-                .performance
-                .adaptive_fps
-                .medium_activity_threshold,
-            low_activity_threshold: self.config.performance.adaptive_fps.low_activity_threshold,
-            ..Default::default()
-        };
-        let mut adaptive_fps = AdaptiveFpsController::new(adaptive_fps_config);
+        let mut adaptive_fps = AdaptiveFpsController::new(frame_rate);
 
         let health_aware_backoff = self.config.performance.health_aware_backoff;
 
@@ -3204,7 +3138,7 @@ impl LamcoDisplayHandler {
                 adaptation_config.clone(),
                 Arc::clone(snapshot),
             )
-            .with_frame_rate(self.config.video.target_fps)
+            .with_frame_rate(stream_fps)
         });
         // Filters the raw NetworkAutoDetect bandwidth sample before it
         // reaches `encoding_adaptation`'s AIMD ceiling — see
@@ -3242,10 +3176,6 @@ impl LamcoDisplayHandler {
             damage_level, explicit_sync_level, dmabuf_level
         );
 
-        // Legacy frame regulator (fallback when adaptive FPS disabled)
-        // Uses configured max_fps (default: 30, can be 60 for high-performance mode)
-        let legacy_fps = self.config.performance.adaptive_fps.max_fps;
-        let mut frame_regulator = FrameRateRegulator::new(legacy_fps);
         let mut frames_sent = 0u64;
         // frames_dropped counts every frame that was not delivered, whatever
         // the cause (see FrameDropReason), and the L2 STRESS-IDR detector reads
@@ -3679,7 +3609,7 @@ impl LamcoDisplayHandler {
                                 adaptation_config.clone(),
                                 Arc::clone(snapshot),
                             )
-                            .with_frame_rate(self.config.video.target_fps)
+                            .with_frame_rate(stream_fps)
                         });
                 } else if link_on_bitmaps {
                     egfx_gate_bypassed = true;
@@ -4149,11 +4079,11 @@ impl LamcoDisplayHandler {
                                 // has to come with a different frame rate.
                                 framerate: if same_size && scale_to_publish.is_some() {
                                     frame_rate_nudged = !frame_rate_nudged;
-                                    Self::stream_fps(&self.config)
+                                    stream_fps
                                         .saturating_sub(u32::from(frame_rate_nudged))
                                         .max(1)
                                 } else {
-                                    Self::stream_fps(&self.config)
+                                    stream_fps
                                 },
                                 use_dmabuf: use_dmabuf_for_resize,
                                 buffer_count: 3,
@@ -5252,11 +5182,7 @@ impl LamcoDisplayHandler {
                         // Asked here rather than below: the gate spends its slot
                         // when it says yes, and cloning a frame only to have it
                         // paced out again would copy megabytes every millisecond.
-                        && if adaptive_fps_enabled {
-                            adaptive_fps.should_capture_frame()
-                        } else {
-                            frame_regulator.should_send_frame()
-                        }
+                        && adaptive_fps.should_capture_frame()
                     {
                         trace!("Re-offering held-back frame {}", cached.frame_id);
                         reoffered_paced = true;
@@ -5314,23 +5240,14 @@ impl LamcoDisplayHandler {
                 last_iter_start = std::time::Instant::now();
                 continue;
             }
-            let should_process = replayed_init
-                || reoffered_paced
-                || if adaptive_fps_enabled {
-                    adaptive_fps.should_capture_frame()
-                } else {
-                    frame_regulator.should_send_frame()
-                };
+            let should_process =
+                replayed_init || reoffered_paced || adaptive_fps.should_capture_frame();
 
             if !should_process {
                 paced_frame_pending = true;
                 frames_paced += 1;
                 if frames_paced.is_multiple_of(30) {
-                    let current_fps = if adaptive_fps_enabled {
-                        adaptive_fps.current_fps()
-                    } else {
-                        30
-                    };
+                    let current_fps = adaptive_fps.current_fps();
                     info!(
                         "Frame rate regulation: paced {} frames, sent {}, target_fps={}",
                         frames_paced, frames_sent, current_fps
@@ -5951,7 +5868,7 @@ impl LamcoDisplayHandler {
                     let config = EncoderConfig {
                         content_mode,
                         bitrate_kbps: self.config.egfx.h264_bitrate,
-                        max_fps: self.config.video.target_fps as f32,
+                        max_fps: stream_fps as f32,
                         enable_skip_frame: true,
                         width: Some(aligned_width),
                         height: Some(aligned_height),
@@ -5968,7 +5885,7 @@ impl LamcoDisplayHandler {
                     info!(
                         "🎬 H.264 encoder config: {}kbps, {}fps, QP[{}-{}], threads={}, color={}, content={:?}",
                         self.config.egfx.h264_bitrate,
-                        self.config.video.target_fps,
+                        stream_fps,
                         self.config.egfx.qp_min,
                         self.config.egfx.qp_max,
                         threads_desc,
@@ -6358,7 +6275,7 @@ impl LamcoDisplayHandler {
                     let timestamp_ms = pipeline_decisions::compute_timestamp_ms(
                         frame.pts,
                         frames_sent,
-                        self.config.video.target_fps,
+                        stream_fps,
                     );
 
                     // Extract CPU-resident pixel data.
@@ -6680,9 +6597,6 @@ impl LamcoDisplayHandler {
                                 frames_skipped_damage,
                                 stats.bandwidth_reduction_percent()
                             );
-                        }
-                        if adaptive_fps_enabled {
-                            adaptive_fps.update(0.0);
                         }
                         continue;
                     }
@@ -8541,19 +8455,37 @@ mod tests {
     #[test]
     fn the_compositor_is_asked_for_the_rate_the_pipeline_can_use() {
         let mut config = crate::config::Config::default_config().unwrap();
-        assert_eq!(LamcoDisplayHandler::stream_fps(&config), 30);
+        assert_eq!(
+            LamcoDisplayHandler::frame_rate_for(&config, true).max_fps,
+            30
+        );
 
         config.performance.adaptive_fps.max_fps = 60;
-        assert_eq!(LamcoDisplayHandler::stream_fps(&config), 60);
+        assert_eq!(
+            LamcoDisplayHandler::frame_rate_for(&config, true).max_fps,
+            60
+        );
 
-        // With adaptive fps off the pipeline runs at the configured target.
-        config.performance.adaptive_fps.enabled = false;
         config.video.target_fps = 15;
-        assert_eq!(LamcoDisplayHandler::stream_fps(&config), 15);
+        let fallback = LamcoDisplayHandler::frame_rate_for(&config, false);
+        assert!(!fallback.enabled);
+        assert_eq!(fallback.max_fps, 15);
 
-        // A zero would make the producer's rate range empty.
+        config.performance.adaptive_fps.enabled = false;
+        assert_eq!(
+            LamcoDisplayHandler::frame_rate_for(&config, true).max_fps,
+            15
+        );
+        config.video.target_fps = 60;
+        config.performance.adaptive_fps.max_fps = 30;
+        assert_eq!(
+            LamcoDisplayHandler::frame_rate_for(&config, true).max_fps,
+            60
+        );
+
         config.video.target_fps = 0;
-        assert_eq!(LamcoDisplayHandler::stream_fps(&config), 1);
+        let rate = LamcoDisplayHandler::frame_rate_for(&config, true);
+        assert_eq!((rate.min_fps, rate.max_fps), (1, 1));
     }
 
     #[tokio::test]
