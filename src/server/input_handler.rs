@@ -353,6 +353,7 @@ fn map_iron_button(button: IronMouseButton) -> (MouseButton, i32) {
 pub enum InputEvent {
     /// Keyboard event from RDP client
     Keyboard(IronKeyboardEvent),
+    ResetUnicode,
     /// Mouse event from RDP client
     Mouse(IronMouseEvent),
     /// MS-RDPEI touch frame from RDP client. Never coalesced or dropped:
@@ -360,6 +361,35 @@ pub enum InputEvent {
     /// whose loss would desync the per-contact state machine.
     Touch(TouchEventPdu),
     ResetTouch,
+}
+
+enum KeyInput {
+    Key(IronKeyboardEvent),
+    Tap(char),
+}
+
+// Unicode PDUs carry UTF-16 units. A client may release the high surrogate
+// before pressing the low one, or release both after pressing the pair.
+// Only the presses form text. Send one balanced tap for the whole scalar.
+fn decode_key(high: &mut Option<u16>, event: IronKeyboardEvent) -> Option<KeyInput> {
+    use IronKeyboardEvent::{UnicodePressed, UnicodeReleased};
+
+    let previous = high.take();
+    match event {
+        UnicodePressed(unit @ 0xd800..=0xdbff) => {
+            *high = Some(unit);
+            None
+        }
+        UnicodePressed(low @ 0xdc00..=0xdfff) => {
+            let ch = char::decode_utf16([previous?, low]).next()?.ok()?;
+            Some(KeyInput::Tap(ch))
+        }
+        UnicodeReleased(unit @ 0xd800..=0xdfff) => {
+            *high = previous.filter(|&value| value == unit);
+            None
+        }
+        other => Some(KeyInput::Key(other)),
+    }
 }
 
 /// Coalesce consecutive Move and RelMove events in a mouse-event batch.
@@ -495,6 +525,7 @@ impl LamcoInputHandler {
 
         tokio::spawn(async move {
             let mut keyboard_batch = Vec::with_capacity(16);
+            let mut high_surrogate = None;
             let mut mouse_batch = Vec::with_capacity(16);
             let mut touch_batch = Vec::with_capacity(16);
             let mut scroll = ScrollRemainder::default();
@@ -557,8 +588,11 @@ impl LamcoInputHandler {
                         match event {
                             InputEvent::Keyboard(kbd) => {
                                 trace!("📥 Input queue: received keyboard event");
-                                keyboard_batch.push(kbd);
+                                if let Some(key) = decode_key(&mut high_surrogate, kbd) {
+                                    keyboard_batch.push(key);
+                                }
                             }
+                            InputEvent::ResetUnicode => high_surrogate = None,
                             InputEvent::Mouse(mouse) => {
                                 trace!("📥 Input queue: received mouse event");
                                 mouse_batch.push(mouse);
@@ -800,6 +834,8 @@ impl LamcoInputHandler {
     pub async fn notify_reconnection(&self) {
         info!("🔄 Input handler: Client reconnected, resetting state");
 
+        // Reset in queue order, after any units still waiting from the old client.
+        let _ = self.input_tx.send(InputEvent::ResetUnicode).await;
         {
             let mut kbd = self.keyboard_handler.lock().await;
             *kbd = KeyboardHandler::new();
@@ -860,9 +896,22 @@ impl LamcoInputHandler {
     async fn handle_keyboard_event_impl(
         session_handle: &Arc<dyn crate::session::SessionHandle>,
         keyboard_handler: &Arc<Mutex<KeyboardHandler>>,
-        event: IronKeyboardEvent,
+        event: KeyInput,
     ) -> Result<(), InputError> {
         let mut keyboard = keyboard_handler.lock().await;
+        let event = match event {
+            KeyInput::Key(event) => event,
+            KeyInput::Tap(ch) => {
+                let keysym = 0x0100_0000 + u32::from(ch);
+                for pressed in [true, false] {
+                    session_handle
+                        .notify_keyboard_keysym(keysym, pressed)
+                        .await
+                        .map_err(input_injection_err)?;
+                }
+                return Ok(());
+            }
+        };
 
         match event {
             IronKeyboardEvent::Pressed { code, extended } => {
@@ -1681,6 +1730,55 @@ mod tests {
         // Unicode keyboard events instead, so falling back to "us" is correct.
         assert_eq!(klid_to_layout_str(0x0412), "us");
         assert_eq!(klid_to_layout_str(0), "us");
+    }
+
+    #[test]
+    fn surrogate_pairs_produce_one_tap_in_either_release_order() {
+        use super::{
+            IronKeyboardEvent::{UnicodePressed as down, UnicodeReleased as up},
+            KeyInput, decode_key,
+        };
+
+        let (h, l) = (0xd83d, 0xde42);
+        for events in [
+            [down(h), up(h), down(l), up(l)],
+            [down(h), down(l), up(l), up(h)],
+            [down(h), down(l), up(h), up(l)],
+        ] {
+            let mut high = None;
+            let mut keys = events
+                .into_iter()
+                .filter_map(|event| decode_key(&mut high, event));
+            assert!(matches!(keys.next(), Some(KeyInput::Tap('🙂'))));
+            assert!(keys.next().is_none());
+            assert_eq!(high, None);
+        }
+    }
+
+    #[test]
+    fn broken_pairs_do_not_consume_the_next_key() {
+        use super::{
+            IronKeyboardEvent::{UnicodePressed as down, UnicodeReleased as up},
+            KeyInput, decode_key,
+        };
+
+        let mut high = None;
+        assert!(decode_key(&mut high, down(0xd800)).is_none());
+        assert!(matches!(
+            decode_key(&mut high, down(0x4e2d)),
+            Some(KeyInput::Key(down(0x4e2d)))
+        ));
+        assert!(matches!(
+            decode_key(&mut high, up(0x4e2d)),
+            Some(KeyInput::Key(up(0x4e2d)))
+        ));
+        assert!(decode_key(&mut high, down(0xde42)).is_none());
+        assert!(decode_key(&mut high, down(0xd800)).is_none());
+        assert!(decode_key(&mut high, down(0xd83d)).is_none());
+        assert!(matches!(
+            decode_key(&mut high, down(0xde42)),
+            Some(KeyInput::Tap('🙂'))
+        ));
     }
 
     #[test]
