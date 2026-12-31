@@ -542,6 +542,19 @@ impl Config {
 
     /// Validate configuration
     pub fn validate(&self) -> Result<()> {
+        if let Some(name) = &self.capture.labwc_exclusive_output {
+            anyhow::ensure!(
+                !name.trim().is_empty() && !self.capture.labwc_virtual_output,
+                "choose either a named labwc_exclusive_output or labwc_virtual_output"
+            );
+            anyhow::ensure!(
+                self.server.desktop_session == "on-connect"
+                    && !self.server.view_only
+                    && self.security.security_mode == "hybrid",
+                "labwc_exclusive_output requires an interactive on-connect session with NLA (hybrid)"
+            );
+        }
+
         self.server
             .listen_addr
             .parse::<SocketAddr>()
@@ -955,6 +968,26 @@ mod tests {
         assert_eq!(config.server.listen_addr, "[::]:3389");
         assert!(config.server.use_portals);
         assert_eq!(config.video.target_fps, 30);
+    }
+
+    #[test]
+    fn labwc_seat_needs_a_named_output_and_authenticated_interactive_session() {
+        let mut config = Config::default_config().unwrap();
+        assert!(config.capture.labwc_exclusive_output.is_none());
+        config.capture.labwc_exclusive_output = Some("Ferry".into());
+        assert!(config.validate().is_err());
+        config.server.desktop_session = "on-connect".into();
+        config.security.auth_method = "none".into();
+        config.security.security_mode = "hybrid".into();
+        config.validate().unwrap();
+        config.server.view_only = true;
+        assert!(config.validate().is_err());
+        config.server.view_only = false;
+        config.capture.labwc_virtual_output = true;
+        assert!(config.validate().is_err());
+        config.capture.labwc_virtual_output = false;
+        config.capture.labwc_exclusive_output = Some(" ".into());
+        assert!(config.validate().is_err());
     }
 
     #[test]

@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Hold local input and display power for the lifetime of Lamco's pipe."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+
+def power(*args):
+    result = subprocess.run(["wlopm", "-j", *args], check=True,
+                            stdout=subprocess.PIPE, timeout=2)
+    if not args:
+        return {o["output"]: o["power-mode"] for o in json.loads(result.stdout)}
+
+
+def pause_devices(source, output, home):
+    root = ET.parse(source).getroot()
+    if root.tag.startswith("{"):
+        ET.register_namespace("", root.tag[1:].split("}")[0])
+    # A device-specific profile takes precedence over a catch-all profile.
+    for device in root.findall("./{*}libinput/{*}device"):
+        mode = device.find("{*}sendEventsMode")
+        if mode is None:
+            mode = ET.SubElement(device, "sendEventsMode")
+        mode.text = "no"
+    default = ET.SubElement(ET.SubElement(root, "libinput"), "device", category="default")
+    ET.SubElement(default, "sendEventsMode").text = "no"
+    # FocusOutput both warps the shared pointer and restores keyboard focus.
+    # Keep the binding in the temporary profile only.
+    keys = ET.SubElement(root, "keyboard")
+    for key, name in (("F34", output), ("F35", home)):
+        if name:
+            binding = ET.SubElement(keys, "keybind", key=key)
+            ET.SubElement(binding, "action", name="FocusOutput", output=name)
+    return ET.tostring(root, encoding="utf-8")
+
+
+def compositor(runtime, config):
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.connect(str(runtime / os.environ["WAYLAND_DISPLAY"]))
+        pid, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    process = os.pidfd_open(pid)
+    proc = Path("/proc") / str(pid)
+    args = (proc / "cmdline").read_bytes().split(b"\0")
+    if (uid != os.getuid() or (proc / "exe").readlink().name != "labwc"
+            or b"-c" not in args or args[args.index(b"-c") + 1] != bytes(config)):
+        raise RuntimeError(f"start labwc with -c {config}")
+    return process
+
+
+def hold(output):
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+    config = runtime / "lamco-labwc.xml"
+    lock = (runtime / "lamco-labwc.lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    process = compositor(runtime, config)
+    original = config.readlink()
+    before = power()
+    if before.get(output) != "on":
+        raise RuntimeError(f"{output} is unavailable")
+    local = [name for name in before if name != output]
+    home = next((n for n in local if before[n] == "on"), None)
+    paused = pause_devices(config, output, home)
+    if not stat.S_ISFIFO(os.fstat(0).st_mode):
+        raise RuntimeError("launch from Lamco with a control pipe")
+    with tempfile.TemporaryDirectory(dir=runtime) as tmp:
+        saved = Path(tmp) / "original"
+        saved.symlink_to(original)
+        override = Path(tmp) / "paused"
+        override.write_bytes(paused)
+        try:
+            override.replace(config)
+            signal.pidfd_send_signal(process, signal.SIGHUP)
+            started = False
+            while True:
+                current = power()
+                if current.keys() != before.keys() or current[output] != "on":
+                    raise RuntimeError("labwc output layout changed")
+                for name in local:
+                    if current[name] == "on":
+                        power("--off", name)
+                if any(current[n] == "on" for n in local):
+                    if any(mode != "off" for n, mode in power().items() if n in local):
+                        raise RuntimeError("local display stayed on")
+                if not started:
+                    subprocess.run(["wtype", "-k", "F34"], check=True, timeout=2)
+                    print("1", end="", flush=True)
+                    started = True
+                readable, _, _ = select.select([0, process], [], [], 6)
+                if process in readable or not readable or not os.read(0, 4096):
+                    return
+        finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            alive = not select.select([process], [], [], 0)[0]
+            try:
+                if alive:
+                    failed = []
+                    for name in local:
+                        try:
+                            power("--" + before[name], name)
+                        except (OSError, subprocess.SubprocessError):
+                            failed.append(name)
+                    if home and home not in failed:
+                        subprocess.run(["wtype", "-k", "F35"], check=True, timeout=2)
+                    if failed:
+                        raise RuntimeError(f"could not restore {failed}")
+            finally:
+                saved.replace(config)
+                if alive:
+                    signal.pidfd_send_signal(process, signal.SIGHUP)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    hold(sys.argv[1])

@@ -33,7 +33,11 @@
 //! - Not Flatpak-compatible (requires direct Wayland socket access)
 //! - Requires PipeWire running on the host
 
+mod named_output;
 pub(crate) mod virtual_output;
+
+use named_output::NamedOutput;
+pub(crate) use named_output::SeatGate;
 use virtual_output::{Touch, VirtualOutput};
 
 use std::{
@@ -109,6 +113,7 @@ pub struct PortalGenericStrategy {
     /// `[cursor] mode = "hidden"` turns it off.
     paint_cursor: bool,
     virtual_output: Option<Arc<VirtualOutput>>,
+    named_output: Option<(String, Arc<SeatGate>)>,
 }
 
 impl PortalGenericStrategy {
@@ -117,7 +122,13 @@ impl PortalGenericStrategy {
             target_fps,
             paint_cursor: true,
             virtual_output: None,
+            named_output: None,
         }
+    }
+
+    pub(crate) fn with_named_output(mut self, name: String, gate: Arc<SeatGate>) -> Self {
+        self.named_output = Some((name, gate));
+        self
     }
 
     pub(crate) fn with_virtual_output(mut self, output: Arc<VirtualOutput>) -> Self {
@@ -236,6 +247,7 @@ impl SessionStrategy for PortalGenericStrategy {
         info!("portal-generic: Creating session with embedded portal backend");
 
         let virtual_output = self.virtual_output.clone();
+        let named_output = self.named_output.clone();
         let target_fps = self.target_fps;
         let cursor_mode = if self.paint_cursor {
             crate::session::strategy::CursorMode::Embedded
@@ -252,13 +264,20 @@ impl SessionStrategy for PortalGenericStrategy {
             let mut wayland = WaylandConnection::connect()
                 .context("Failed to connect to Wayland display")?;
             let protocols = wayland.available_protocols().clone();
-            let sources = wayland.state().get_sources();
-            if virtual_output.is_some() {
+            let mut sources = wayland.state().get_sources();
+            if virtual_output.is_some() || named_output.is_some() {
                 anyhow::ensure!(protocols.wlr_virtual_pointer && protocols.zwp_virtual_keyboard,
-                    "nested labwc requires Wayland virtual input");
+                    "labwc requires Wayland virtual input");
+            }
+            if virtual_output.is_some() {
                 anyhow::ensure!(sources.len() == 1 && sources[0].name == virtual_output::NAME,
                     "expected a single nested labwc output");
             }
+            let selected = if let Some((name, gate)) = named_output {
+                Some(NamedOutput::select(&mut sources, &name, gate, wayland.shared_state())?)
+            } else {
+                None
+            };
 
             info!(
                 "portal-generic: Connected, {} outputs, capture={}/{}  input={}/{}  clipboard={}/{}",
@@ -336,8 +355,11 @@ impl SessionStrategy for PortalGenericStrategy {
             // EIS bridge mode has issues on labwc; wlr-virtual-pointer/keyboard work directly.
             let input_config = {
                 let mut cfg = InputBackendConfig::from_env();
-                // Only override if env didn't explicitly set a preference
-                if virtual_output.is_some() || std::env::var("XDP_GENERIC_INPUT_PROTOCOL").is_err() {
+                // labwc's local libinput devices may be suspended during capture.
+                if selected.is_some() {
+                    cfg.allow_fallback = false;
+                }
+                if selected.is_some() || virtual_output.is_some() || std::env::var("XDP_GENERIC_INPUT_PROTOCOL").is_err() {
                     cfg.preferred = xdg_desktop_portal_generic::services::input::InputProtocol::WlrVirtualInput;
                 }
                 cfg
@@ -350,13 +372,10 @@ impl SessionStrategy for PortalGenericStrategy {
 
             // Create a default input context for this session
             let session_id = format!("lamco-rdp-{}", uuid::Uuid::new_v4());
-            let devices = DeviceTypes {
-                keyboard: true,
-                pointer: true,
-                touchscreen: false,
-            };
-            input_backend.create_context(&session_id, devices)
-                .map_err(|e| anyhow::anyhow!("Input context: {e}"))?;
+            if selected.is_none() {
+                input_backend.create_context(&session_id, input_devices())
+                    .map_err(|e| anyhow::anyhow!("Input context: {e}"))?;
+            }
 
             // Create capture backend with server-informed preferences
             let mut capture_backend = create_capture_backend(
@@ -470,6 +489,7 @@ impl SessionStrategy for PortalGenericStrategy {
             let handle = PortalGenericSessionHandle {
                 session_id,
                 virtual_output,
+                selected,
                 input_backend: Arc::new(Mutex::new(input_backend)),
                 uinput_pointer,
                 pointer_backend,
@@ -498,6 +518,9 @@ impl SessionStrategy for PortalGenericStrategy {
             health_reporter: std::sync::OnceLock::new(),
         });
 
+        if let Some(target) = &session.handle.selected {
+            target.bind(&session);
+        }
         Ok(session)
     }
 
@@ -508,6 +531,14 @@ impl SessionStrategy for PortalGenericStrategy {
         // - PipeWire streams destroyed
         // - Virtual devices released
         Ok(())
+    }
+}
+
+fn input_devices() -> DeviceTypes {
+    DeviceTypes {
+        keyboard: true,
+        pointer: true,
+        touchscreen: false,
     }
 }
 
@@ -889,6 +920,7 @@ impl SessionHandle for PortalGenericSessionWithStop {
 pub struct PortalGenericSessionHandle {
     session_id: String,
     virtual_output: Option<Arc<VirtualOutput>>,
+    selected: Option<NamedOutput>,
     input_backend: Arc<Mutex<Box<dyn InputBackend>>>,
     /// Application-owned `/dev/uinput` pointer, used only on compositors that
     /// expose a virtual keyboard but no `wlr-virtual-pointer` (COSMIC). When
@@ -922,13 +954,23 @@ pub struct PortalGenericSessionHandle {
     captured_outputs: Vec<u32>,
 }
 
-/// The backend's table from each stream to the output it shows, built from the
-/// streams' current geometry and the mapping ids and scales the capture side
-/// reported for them.
-///
-/// Empty for a single stream: with nothing to tell apart the backend spreads a
-/// position over the compositor's own layout, which is exact there and can't go
-/// stale the way a recorded geometry can.
+impl PortalGenericSessionHandle {
+    fn inject(&self, event: InputEvent) -> Result<()> {
+        let send = |event| {
+            self.input_backend
+                .lock()
+                .map_err(|e| anyhow::anyhow!("Input backend lock poisoned: {e}"))?
+                .inject_event(&self.session_id, event)
+                .map_err(|e| anyhow::anyhow!("Input injection failed: {e}"))
+        };
+        if let Some(target) = &self.selected {
+            target.forward(event, send)
+        } else {
+            send(event)
+        }
+    }
+}
+
 /// Why a run of screen capture failures happened, as far as the compositor says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CaptureFailure {
@@ -969,6 +1011,8 @@ async fn capture_failure_cause(output: Option<String>) -> CaptureFailure {
     }
 }
 
+/// A single stream uses normalized positions. NamedOutput handles projecting
+/// the captured region onto the full desktop when only one head is shared.
 fn output_mappings(
     streams: &[StreamInfo],
     mapping_meta: &[(u32, Option<String>, i32)],
@@ -1153,44 +1197,19 @@ impl SessionHandle for PortalGenericSessionHandle {
             time_usec: current_time_usec(),
         });
 
-        let mut backend = self
-            .input_backend
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Input backend lock poisoned: {e}"))?;
-        backend
-            .inject_event(&self.session_id, event)
-            .map_err(|e| anyhow::anyhow!("Keyboard inject: {e}"))?;
-
-        Ok(())
+        self.inject(event)
     }
 
     async fn notify_keyboard_keysym(&self, keysym: u32, pressed: bool) -> Result<()> {
-        let mut backend = self
+        let keycode = self
             .input_backend
             .lock()
-            .map_err(|e| anyhow::anyhow!("Input backend lock poisoned: {e}"))?;
-
-        // Same resolution xdg_desktop_portal_generic's own NotifyKeyboardKeysym
-        // D-Bus handler performs; InputBackend::keysym_to_keycode is public API
-        // for exactly this purpose, so no change to that crate is needed here.
-        let keycode = backend.keysym_to_keycode(keysym).ok_or_else(|| {
-            anyhow::anyhow!("No keycode found for keysym 0x{keysym:04x} in current keymap")
-        })?;
-
-        let event = InputEvent::Keyboard(KeyboardEvent {
-            keycode,
-            state: if pressed {
-                KeyState::Pressed
-            } else {
-                KeyState::Released
-            },
-            time_usec: current_time_usec(),
-        });
-        backend
-            .inject_event(&self.session_id, event)
-            .map_err(|e| anyhow::anyhow!("Keyboard inject: {e}"))?;
-
-        Ok(())
+            .map_err(|e| anyhow::anyhow!("Input backend lock poisoned: {e}"))?
+            .keysym_to_keycode(keysym)
+            .with_context(|| {
+                format!("No keycode found for keysym 0x{keysym:04x} in current keymap")
+            })?;
+        self.notify_keyboard_keycode(keycode as i32, pressed).await
     }
 
     async fn notify_pointer_motion_absolute(&self, stream_id: u32, x: f64, y: f64) -> Result<()> {
@@ -1232,15 +1251,7 @@ impl SessionHandle for PortalGenericSessionHandle {
             time_usec: current_time_usec(),
         });
 
-        let mut backend = self
-            .input_backend
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Input backend lock poisoned: {e}"))?;
-        backend
-            .inject_event(&self.session_id, event)
-            .map_err(|e| anyhow::anyhow!("Pointer motion inject: {e}"))?;
-
-        Ok(())
+        self.inject(event)
     }
 
     async fn notify_pointer_button(&self, button: i32, pressed: bool) -> Result<()> {
@@ -1261,15 +1272,7 @@ impl SessionHandle for PortalGenericSessionHandle {
             time_usec: current_time_usec(),
         });
 
-        let mut backend = self
-            .input_backend
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Input backend lock poisoned: {e}"))?;
-        backend
-            .inject_event(&self.session_id, event)
-            .map_err(|e| anyhow::anyhow!("Pointer button inject: {e}"))?;
-
-        Ok(())
+        self.inject(event)
     }
 
     async fn notify_pointer_axis(&self, dx: f64, dy: f64) -> Result<()> {
@@ -1286,15 +1289,7 @@ impl SessionHandle for PortalGenericSessionHandle {
             time_usec: current_time_usec(),
         });
 
-        let mut backend = self
-            .input_backend
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Input backend lock poisoned: {e}"))?;
-        backend
-            .inject_event(&self.session_id, event)
-            .map_err(|e| anyhow::anyhow!("Pointer axis inject: {e}"))?;
-
-        Ok(())
+        self.inject(event)
     }
 
     fn clipboard_source(&self) -> crate::session::strategy::ClipboardSource {

@@ -789,6 +789,9 @@ pub struct LamcoDisplayHandler {
     /// The pipeline's end of the same slot (taken by pipeline loop on first start)
     resize_rx: Arc<std::sync::Mutex<Option<ResizeSlot>>>,
 
+    #[cfg(feature = "portal-generic")]
+    pub(super) exclusive: Option<Arc<super::labwc_seat::ExclusiveSeat>>,
+
     /// Whether a client is actively connected and consuming frames.
     /// Set true on new connection (in `updates()`), false on disconnect.
     /// The pipeline loop checks this to avoid encoding/sending frames to nobody.
@@ -1304,6 +1307,12 @@ impl LamcoDisplayHandler {
             egfx_surface_map: Arc::new(tokio::sync::Mutex::new(None)),
             gfx_handler_state,
             server_event_tx: Arc::new(RwLock::new(None)),
+            #[cfg(feature = "portal-generic")]
+            exclusive: config
+                .capture
+                .labwc_exclusive_output
+                .clone()
+                .map(super::labwc_seat::ExclusiveSeat::new),
             config,
             service_registry,
             egfx_needs_init: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -1495,13 +1504,22 @@ impl LamcoDisplayHandler {
         {
             *self.wayland_observers.rebuild.session.write() = None;
         }
-        if self.config.capture.labwc_virtual_output {
+        if self.config.capture.uses_labwc_output() {
             self.attached
                 .store(false, std::sync::atomic::Ordering::Release);
         }
         let node = self.capture_node.load(std::sync::atomic::Ordering::Acquire);
         self.destroy_capture_stream(node).await;
         info!("Desktop capture released");
+    }
+
+    #[cfg(feature = "wayland")]
+    fn seat_ready(&self) -> bool {
+        #[cfg(feature = "portal-generic")]
+        if let Some(seat) = &self.exclusive {
+            return seat.gate.is_ready();
+        }
+        true
     }
 
     /// How many outputs the capture has.
@@ -1960,6 +1978,10 @@ impl LamcoDisplayHandler {
     pub fn on_client_disconnect(&self) {
         self.client_active
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(feature = "portal-generic")]
+        if let Some(seat) = &self.exclusive {
+            seat.release();
+        }
         // Record that a real disconnect happened so the next connect-start reset
         // in updates() drives clipboard teardown. A resize-driven
         // DeactivationReactivation leaves this false and is left alone.
@@ -2455,8 +2477,13 @@ impl LamcoDisplayHandler {
         }
         let heads = out.heads();
         #[cfg(feature = "portal-generic")]
-        if self.config.capture.labwc_virtual_output {
-            let name = crate::session::strategies::portal_generic::virtual_output::NAME;
+        if self.config.capture.uses_labwc_output() {
+            let name = self
+                .config
+                .capture
+                .labwc_exclusive_output
+                .as_deref()
+                .unwrap_or(crate::session::strategies::portal_generic::virtual_output::NAME);
             heads.get(name).filter(|head| head.enabled)?;
             return Some(
                 self.wayland_observers
@@ -3954,10 +3981,11 @@ impl LamcoDisplayHandler {
                 #[cfg(feature = "wayland")]
                 pending_configuration.take_if(|config| !wayland_client::Proxy::is_alive(config));
                 #[cfg(feature = "wayland")]
-                let waiting = handler.config.capture.labwc_virtual_output
+                let waiting = handler.config.capture.uses_labwc_output()
                     && (!crate::login::gate().is_open()
                         || !handler.is_attached()
                         || handler.stream_heads().is_none()
+                        || !handler.seat_ready()
                         || pending_configuration.is_some());
                 #[cfg(not(feature = "wayland"))]
                 let waiting = false;
@@ -3975,10 +4003,13 @@ impl LamcoDisplayHandler {
                 // when the client changes only its scale. Never scale a real head.
                 let mut output_scale = None;
                 if !waiting && let Some(percent) = handler.take_client_scale_request() {
-                    if handler.config.capture.labwc_virtual_output
+                    if handler.config.capture.uses_labwc_output()
                         && handler.config.display.allow_resize
                     {
-                        if (100..=500).contains(&percent) {
+                        if (100..=500).contains(&percent)
+                            && (handler.config.capture.labwc_exclusive_output.is_none()
+                                || percent % 100 == 0)
+                        {
                             output_scale = Some(f64::from(percent) / 100.0);
                             let size = *handler.size.read().await;
                             latest_resize.get_or_insert_with(|| {
@@ -4022,7 +4053,7 @@ impl LamcoDisplayHandler {
                 // Only a settled virtual output can make the whole resize redundant.
                 #[cfg(feature = "wayland")]
                 if let Some(req) = &latest_resize
-                    && handler.config.capture.labwc_virtual_output
+                    && handler.config.capture.uses_labwc_output()
                     && !pending_resize
                     && awaiting_output_size.is_none()
                     && let [monitor] = req.monitors.as_slice()
@@ -4097,7 +4128,7 @@ impl LamcoDisplayHandler {
                                         0,
                                     ))
                                 });
-                            if !self.config.capture.labwc_virtual_output
+                            if !self.config.capture.uses_labwc_output()
                                 && let Some(original) = original
                             {
                                 self.wayland_observers
@@ -4123,7 +4154,7 @@ impl LamcoDisplayHandler {
                                 output_scale,
                             ) {
                                 Ok(configuration) => {
-                                    if self.config.capture.labwc_virtual_output {
+                                    if self.config.capture.uses_labwc_output() {
                                         pending_configuration = configuration;
                                     }
                                     info!(
@@ -4582,6 +4613,25 @@ impl LamcoDisplayHandler {
             if login_open {
                 handler.apply_pointer_policy().await;
             }
+            // A static desktop may supply only the previous capture's cached
+            // frame on reconnect. It needs the same seat as a live frame.
+            #[cfg(feature = "portal-generic")]
+            if login_open
+                && handler.is_attached()
+                && (frame.is_some()
+                    || !held_desktop.is_empty()
+                    || (cached_frame.is_some() && !cached_is_login))
+                && let Some(seat) = &handler.exclusive
+                && !seat.gate.is_ready()
+                && handler
+                    .client_active
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                seat.acquire(&handler.client_active);
+                pending_frame = frame;
+                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+                continue;
+            }
             let frame = if login_open {
                 match held_desktop.pop_first() {
                     Some((_, held)) => {
@@ -4736,7 +4786,7 @@ impl LamcoDisplayHandler {
                                 self.restore_output_modes();
                             }
                             awaiting_output_size = None;
-                        } else if handler.config.capture.labwc_virtual_output {
+                        } else if handler.config.capture.uses_labwc_output() {
                             // An older frame can arrive after the next mode was
                             // requested. Advertising it would reactivate the client twice.
                             cached_frame = None;
@@ -5494,7 +5544,7 @@ impl LamcoDisplayHandler {
             // pointer under an ongoing gesture on every resize.
             if self.config.display.frame_transform == "auto"
                 && !orientation_attempted
-                && !self.config.capture.labwc_virtual_output
+                && !self.config.capture.uses_labwc_output()
             {
                 let compositor_name = self.service_registry.compositor_name().to_string();
                 match &orientation_stage {
@@ -7872,7 +7922,7 @@ impl RdpServerDisplay for LamcoDisplayHandler {
     /// at it. The desktop's own size follows with its first frame.
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
         self.initial_size = None;
-        if self.config.capture.labwc_virtual_output && self.config.display.allow_resize {
+        if self.config.capture.uses_labwc_output() && self.config.display.allow_resize {
             let width = client_size.width & !1;
             let height = client_size.height;
             let allowed = &self.config.display.allowed_resolutions;
@@ -8083,7 +8133,7 @@ impl RdpServerDisplay for LamcoDisplayHandler {
         // An admitted client can rotate while labwc is creating its output.
         // The pipeline keeps the latest layout until the desktop is ready.
         let gate = crate::login::gate();
-        let ready = if self.config.capture.labwc_virtual_output {
+        let ready = if self.config.capture.uses_labwc_output() {
             gate.is_admitted()
         } else {
             gate.is_open()
@@ -8171,7 +8221,7 @@ impl RdpServerDisplay for LamcoDisplayHandler {
 
             // For a virtual output this may be the placeholder or a frame
             // from before a pending rotation. Compare the output mode later.
-            if !self.config.capture.labwc_virtual_output
+            if !self.config.capture.uses_labwc_output()
                 && self
                     .stream_info()
                     .get(stream_index)
@@ -8254,6 +8304,8 @@ impl Clone for LamcoDisplayHandler {
             initial_size: None,
             resize_tx: self.resize_tx.clone(),
             resize_rx: Arc::clone(&self.resize_rx),
+            #[cfg(feature = "portal-generic")]
+            exclusive: self.exclusive.clone(),
             client_active: Arc::clone(&self.client_active),
             connection_generation: Arc::clone(&self.connection_generation),
             link_generation: Arc::clone(&self.link_generation),
@@ -8600,6 +8652,20 @@ mod tests {
             Arc::new(ServiceRegistry::from_compositor(caps)),
             Arc::default(),
         )
+    }
+
+    #[cfg(feature = "portal-generic")]
+    #[tokio::test]
+    async fn a_short_connection_still_releases_the_exclusive_seat() {
+        use std::sync::atomic::Ordering;
+
+        let mut display = virtual_display();
+        display.exclusive = Some(crate::server::labwc_seat::ExclusiveSeat::new(
+            "Ferry".into(),
+        ));
+        display.client_active.store(true, Ordering::Release);
+        crate::server::perform_disconnect_cleanup(&display, None, false).await;
+        assert!(!display.client_active.load(Ordering::Acquire));
     }
 
     #[tokio::test]

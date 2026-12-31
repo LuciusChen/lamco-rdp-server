@@ -311,6 +311,16 @@ pub struct CaptureProtocolConfig {
     /// Start a separate labwc desktop and capture its single Wayland output.
     #[serde(default)]
     pub labwc_virtual_output: bool,
+
+    /// Use an existing labwc headless output and pause the local seat while connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labwc_exclusive_output: Option<String>,
+}
+
+impl CaptureProtocolConfig {
+    pub(crate) fn uses_labwc_output(&self) -> bool {
+        self.labwc_virtual_output || self.labwc_exclusive_output.is_some()
+    }
 }
 
 fn default_protocol_auto() -> String {
@@ -334,6 +344,7 @@ impl Default for CaptureProtocolConfig {
             gnome_record_mode: "auto".to_string(),
             gnome_virtual_is_platform: false,
             labwc_virtual_output: false,
+            labwc_exclusive_output: None,
         }
     }
 }

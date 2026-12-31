@@ -73,6 +73,8 @@ mod frame_drops;
 mod gfx_factory;
 mod graphics_drain;
 mod input_handler;
+#[cfg(feature = "portal-generic")]
+mod labwc_seat;
 mod monitor_presentation;
 #[expect(dead_code, reason = "WIP: not yet integrated into the server pipeline")]
 mod multiplexer_loop;
@@ -1251,7 +1253,7 @@ impl LamcoRdpServer {
         // IronRDP decides which channels to offer before an on-connect
         // capture exists. The virtual output has a known resize path.
         let resize_virtual_output =
-            config.capture.labwc_virtual_output && output_control && config.display.allow_resize;
+            config.capture.uses_labwc_output() && output_control && config.display.allow_resize;
         if resize_virtual_output {
             display_handler.set_offers_display_control(true);
         }
@@ -1441,6 +1443,12 @@ impl LamcoRdpServer {
             .parse()
             .context("Invalid listen address")?;
 
+        if config.capture.labwc_exclusive_output.is_some() {
+            anyhow::ensure!(
+                hybrid_in_use(&config.security.security_mode, tls_pub_key.is_some()),
+                "refusing labwc seat control without NLA"
+            );
+        }
         let policy = connection_policy(
             &config.security.auth_method,
             hybrid_in_use(&config.security.security_mode, tls_pub_key.is_some()),
@@ -1813,6 +1821,11 @@ impl LamcoRdpServer {
                     result = accept => result,
                     () = output.closed() => Err(anyhow::anyhow!("nested labwc stopped")),
                 }
+            } else if let Some(seat) = &self.display_handler.exclusive {
+                tokio::select! {
+                    result = accept => result,
+                    err = seat.run() => Err(err),
+                }
             } else {
                 accept.await
             }
@@ -1978,6 +1991,10 @@ pub(crate) async fn perform_disconnect_cleanup(
     health_subscriber: Option<&HealthSubscriber>,
     served: bool,
 ) -> bool {
+    // A mobile client can finish NLA, take the seat and disappear in
+    // under a second. The transport classifies such a reset as a probe.
+    #[cfg(feature = "portal-generic")]
+    let served = served || display_handler.exclusive.is_some();
     if served {
         info!("Client disconnected - performing cleanup");
 
@@ -2237,7 +2254,7 @@ async fn release_desktop(ctx: &attach::AttachContext) -> bool {
     };
     let session_type = session.session_type();
     let virtual_output =
-        ctx.config.capture.labwc_virtual_output && session_type == SessionType::PortalGeneric;
+        ctx.config.capture.uses_labwc_output() && session_type == SessionType::PortalGeneric;
     if !virtual_output
         && !matches!(
             session_type,

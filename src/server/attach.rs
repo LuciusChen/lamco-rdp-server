@@ -322,8 +322,7 @@ async fn create_session(
         .video
         .target_fps
         .max(config.performance.adaptive_fps.max_fps);
-    let strategy: Box<dyn crate::session::SessionStrategy> = if config.capture.labwc_virtual_output
-    {
+    let strategy: Box<dyn crate::session::SessionStrategy> = if config.capture.uses_labwc_output() {
         #[cfg(not(feature = "portal-generic"))]
         anyhow::bail!("labwc virtual output needs portal-generic");
         #[cfg(feature = "portal-generic")]
@@ -332,15 +331,20 @@ async fn create_session(
                 !config.server.view_only,
                 "labwc virtual output needs an interactive session"
             );
-            Box::new(
+            let strategy =
                 crate::session::strategies::PortalGenericStrategy::new(Some(capture_pacing_fps))
-                    .with_paint_cursor(cursor_mode != crate::session::strategy::CursorMode::Hidden)
-                    .with_virtual_output(
+                    .with_paint_cursor(cursor_mode != crate::session::strategy::CursorMode::Hidden);
+            if let Some(seat) = &ctx.display_handler.exclusive {
+                Box::new(strategy.with_named_output(seat.name.clone(), Arc::clone(&seat.gate)))
+            } else {
+                Box::new(
+                    strategy.with_virtual_output(
                         ctx.virtual_output
                             .clone()
                             .context("nested labwc unavailable")?,
                     ),
-            )
+                )
+            }
         }
     } else if config.server.view_only {
         info!("View-only mode requested via configuration");
@@ -447,7 +451,7 @@ async fn create_session(
     let session = match created {
         Ok(handle) => handle,
         // A desktop picker could expose a physical monitor instead.
-        Err(e) if config.capture.labwc_virtual_output => return Err(e),
+        Err(e) if config.capture.uses_labwc_output() => return Err(e),
         // Asking a person who just said no to remote control for a view-only share instead
         // doesn't take the answer (design 16).
         Err(declined) if permission_declined(&declined) => {

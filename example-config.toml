@@ -242,6 +242,10 @@ gnome_virtual_is_platform = false
 # See contrib/labwc for the session environment and startup example.
 labwc_virtual_output = false
 
+# Alternatively, take over an existing labwc headless output after NLA sign-in.
+# Requires the labwc session setup and recovery helper in contrib/labwc.
+# labwc_exclusive_output = "Ferry"
+
 # Ext-capture handshake timeout in milliseconds
 # How long to wait for the compositor to deliver constraint events after
 # requesting an ext-image-copy-capture session. Some compositors advertise
