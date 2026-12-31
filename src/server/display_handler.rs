@@ -4427,6 +4427,19 @@ impl LamcoDisplayHandler {
 
             let mut frame = match frame {
                 Some(f) => {
+                    // Input opens capture even when it was already running. Notice
+                    // it on a fresh frame, before pacing can hold that frame back.
+                    let opens = handler.frame_gate.opened_count();
+                    if opens != seen_gate_opens {
+                        seen_gate_opens = opens;
+                        idle_capture = pipeline_decisions::IdleCapture::default();
+                        if login_open
+                            && adaptive_fps_enabled
+                            && latency_mode == LatencyMode::Interactive
+                        {
+                            adaptive_fps.note_input(Instant::now());
+                        }
+                    }
                     cached_is_login = !login_open;
                     // Always cache the latest frame for replay on EGFX init.
                     // Clone is cheap: VideoFrame.data is Arc<Vec<u8>>.
@@ -6483,12 +6496,6 @@ impl LamcoDisplayHandler {
                             .map(|c| (c.id, c.position.0, c.position.1));
                         let cursor_moved = cursor != last_cursor;
                         last_cursor = cursor;
-                        let opens = handler.frame_gate.opened_count();
-                        if opens != seen_gate_opens {
-                            // Opened from outside (client input): start counting again.
-                            seen_gate_opens = opens;
-                            idle_capture = pipeline_decisions::IdleCapture::default();
-                        }
                         // The periodic keyframe is the server's own refresh and skips damage
                         // detection, so it says nothing about whether the picture changed. Taken
                         // for a change, it put a still desktop's capture back to full rate every
@@ -6510,6 +6517,11 @@ impl LamcoDisplayHandler {
                                     interval.as_millis()
                                 );
                                 handler.frame_gate.close_to(interval);
+                                // Input may have reopened capture while this still
+                                // frame was being compared. Keep that wake pending.
+                                if handler.frame_gate.opened_count() != seen_gate_opens {
+                                    handler.frame_gate.open();
+                                }
                             }
                             pipeline_decisions::GateAdvice::Open => {
                                 if handler.frame_gate.is_closed() {
@@ -6519,7 +6531,8 @@ impl LamcoDisplayHandler {
                                     );
                                 }
                                 handler.frame_gate.open();
-                                seen_gate_opens = handler.frame_gate.opened_count();
+                                // Account for our own open only, not concurrent input.
+                                seen_gate_opens = seen_gate_opens.wrapping_add(1);
                             }
                             pipeline_decisions::GateAdvice::Keep => {}
                         }
