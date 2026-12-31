@@ -50,7 +50,7 @@
     reason = "SIMD intrinsics gated by cfg(target_feature); expect would be unfulfilled on scalar targets"
 )]
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 /// A rectangular region of the screen that has changed
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -502,15 +502,13 @@ pub(crate) fn tiles_to_regions(
 /// enabling bandwidth-efficient encoding of only modified areas.
 pub struct DamageDetector {
     config: DamageConfig,
-    previous_frame: Option<Vec<u8>>,
+    previous_frame: Option<Arc<Vec<u8>>>,
     previous_dimensions: Option<(u32, u32)>,
     /// Reused between frames to avoid allocation
     tile_dirty: Vec<bool>,
     tiles_x: usize,
     tiles_y: usize,
     stats: DamageStats,
-    /// Forces full-frame damage on next detect() call
-    invalidated: bool,
 }
 
 impl DamageDetector {
@@ -523,7 +521,6 @@ impl DamageDetector {
             tiles_x: 0,
             tiles_y: 0,
             stats: DamageStats::default(),
-            invalidated: true,
         }
     }
 
@@ -535,11 +532,25 @@ impl DamageDetector {
     /// damage on the first call or after invalidation.
     ///
     /// `frame` must be BGRA pixel data (4 bytes per pixel).
-    #[expect(
-        clippy::unwrap_used,
-        reason = "previous_frame is guaranteed Some after first frame check"
-    )]
     pub fn detect(&mut self, frame: &[u8], width: u32, height: u32) -> Vec<DamageRegion> {
+        let regions = self.compare(frame, width, height);
+        self.update_reference(frame);
+        regions
+    }
+
+    /// Keep the capture's immutable pixels for the next comparison.
+    pub(crate) fn detect_shared(
+        &mut self,
+        frame: &Arc<Vec<u8>>,
+        width: u32,
+        height: u32,
+    ) -> Vec<DamageRegion> {
+        let regions = self.compare(frame, width, height);
+        self.update_shared_reference(frame);
+        regions
+    }
+
+    fn compare(&mut self, frame: &[u8], width: u32, height: u32) -> Vec<DamageRegion> {
         let start = Instant::now();
         let frame_area = width as u64 * height as u64;
         let expected_len = (width as usize) * (height as usize) * 4;
@@ -554,29 +565,17 @@ impl DamageDetector {
             height
         );
 
-        let dimensions_changed = self
-            .previous_dimensions
-            .is_none_or(|(w, h)| w != width || h != height);
-
-        if self.previous_frame.is_none() || self.invalidated || dimensions_changed {
+        let regions = if self.previous_dimensions == Some((width, height))
+            && let Some(previous) = self.previous_frame.take()
+        {
+            let regions = self.detect_changes(&previous, frame, width, height);
+            self.previous_frame = Some(previous);
+            regions
+        } else {
             self.update_tile_grid(width, height);
-            self.previous_frame = Some(frame.to_vec());
             self.previous_dimensions = Some((width, height));
-            self.invalidated = false;
-
-            self.stats.frames_processed += 1;
-            self.stats.frames_full += 1;
-            self.stats.total_damage_area += frame_area;
-            self.stats.total_frame_area += frame_area;
-            self.stats.total_detection_time_ns += start.elapsed().as_nanos() as u64;
-            self.stats.update_averages();
-
-            return vec![DamageRegion::full_frame(width, height)];
-        }
-
-        // Take ownership of previous frame temporarily to avoid borrow issues
-        let mut prev_frame = self.previous_frame.take().unwrap();
-        let regions = self.detect_changes(&prev_frame, frame, width, height);
+            vec![DamageRegion::full_frame(width, height)]
+        };
 
         let damage_area: u64 = regions.iter().map(DamageRegion::area).sum();
 
@@ -596,11 +595,6 @@ impl DamageDetector {
         self.stats.total_detection_time_ns += start.elapsed().as_nanos() as u64;
         self.stats.update_averages();
 
-        // Store current frame for next comparison (reuse allocation)
-        prev_frame.clear();
-        prev_frame.extend_from_slice(frame);
-        self.previous_frame = Some(prev_frame);
-
         regions
     }
 
@@ -609,18 +603,23 @@ impl DamageDetector {
     /// Call this when compositor-provided damage is used instead of pixel diff,
     /// so the fallback detector stays synchronized if compositor damage stops.
     pub fn update_reference(&mut self, frame: &[u8]) {
-        if let Some(ref mut prev) = self.previous_frame {
+        if let Some(prev) = self.previous_frame.as_mut().and_then(Arc::get_mut) {
             prev.clear();
             prev.extend_from_slice(frame);
         } else {
-            self.previous_frame = Some(frame.to_vec());
+            self.previous_frame = Some(Arc::new(frame.to_vec()));
         }
+    }
+
+    pub(crate) fn update_shared_reference(&mut self, frame: &Arc<Vec<u8>>) {
+        self.previous_frame = Some(Arc::clone(frame));
     }
 
     /// Call after resolution changes, keyframe requests,
     /// or other events that require a full refresh.
     pub fn invalidate(&mut self) {
-        self.invalidated = true;
+        self.previous_frame = None;
+        self.previous_dimensions = None;
     }
 
     pub fn stats(&self) -> &DamageStats {
@@ -973,6 +972,34 @@ mod tests {
         let regions = merge_regions(vec![r1, r2, r3], 32);
         assert_eq!(regions.len(), 1); // All merged into one
         assert_eq!(regions[0].width, 224);
+    }
+
+    #[test]
+    fn shared_reference_survives_a_switch_between_damage_sources() {
+        let mut detector = DamageDetector::with_defaults();
+        let black = Arc::new(vec![0; 64 * 64 * 4]);
+        let white = Arc::new(vec![255; black.len()]);
+        let full = [DamageRegion::full_frame(64, 64)];
+
+        assert_eq!(detector.detect_shared(&black, 64, 64), full);
+        assert_eq!(Arc::strong_count(&black), 2);
+        detector.update_shared_reference(&white);
+        assert_eq!(Arc::strong_count(&black), 1);
+        assert_eq!(Arc::strong_count(&white), 2);
+        assert!(detector.detect_shared(&white, 64, 64).is_empty());
+
+        // A borrowed frame must not overwrite the outstanding shared pixels.
+        assert_eq!(detector.detect(&black, 64, 64), full);
+        assert_eq!(white[0], 255);
+        assert!(detector.detect_shared(&black, 64, 64).is_empty());
+        detector.invalidate();
+        assert_eq!(Arc::strong_count(&black), 1);
+        detector.update_shared_reference(&black);
+        assert_eq!(detector.detect_shared(&black, 64, 64), full);
+        assert_eq!(
+            detector.detect_shared(&black, 32, 128),
+            [DamageRegion::full_frame(32, 128)]
+        );
     }
 
     #[test]
