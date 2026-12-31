@@ -2235,10 +2235,7 @@ impl LamcoDisplayHandler {
         debug!("Display update channel reset for new client");
     }
 
-    /// Pad frame to aligned dimensions (16-pixel boundary)
-    ///
-    /// MS-RDPEGFX requires surface dimensions to be multiples of 16.
-    /// This function pads the frame by replicating edge pixels.
+    /// Pad the H.264 picture to a 16-pixel boundary by replicating edge pixels.
     ///
     /// `padded` is the caller's buffer, kept between frames: a frame-sized buffer
     /// allocated and freed for every frame stays in glibc's arena for the thread
@@ -2357,8 +2354,34 @@ impl LamcoDisplayHandler {
         "ready" // Should not reach here if is_egfx_ready() is false
     }
 
+    // The router reads padded rows, but both AVC regions and ClearCodec
+    // destinations must fit the surface created from the visible frame.
+    fn multicodec_for_surface(
+        &self,
+        frame: &VideoFrame,
+        previous: Option<crate::multicodec::MulticodecEngine>,
+    ) -> crate::multicodec::MulticodecEngine {
+        let size = (frame.width as u16, frame.height as u16);
+        // Attaching the desktop can reuse the login surface. Send all its
+        // pixels again, but keep the ClearCodec sequence the client saw.
+        if let Some(mut engine) = previous.filter(|engine| engine.size() == size) {
+            engine.reset();
+            return engine;
+        }
+        info!(
+            "Multicodec: mixed frames on for this client ({}x{})",
+            frame.width, frame.height
+        );
+        crate::multicodec::MulticodecEngine::new(
+            self.config.egfx.multicodec.clone(),
+            size.0,
+            size.1,
+        )
+    }
+
     /// Set up EGFX surface for frame delivery (shared by AVC and V8 paths),
-    /// for the monitor pipeline task identified by `node_id`.
+    /// for the monitor pipeline task identified by `node_id`. Returns the
+    /// sender and whether the client kept the existing surface.
     ///
     /// Single-monitor connections (the overwhelmingly common case) take the
     /// original path unchanged: one surface, mapped to `(0, 0)`, using the
@@ -2371,7 +2394,7 @@ impl LamcoDisplayHandler {
         node_id: u32,
         frame_width: u32,
         frame_height: u32,
-    ) -> Option<EgfxFrameSender> {
+    ) -> Option<(EgfxFrameSender, bool)> {
         if self.presented_count() <= 1 {
             return self
                 .setup_single_egfx_surface(frame_width, frame_height)
@@ -2413,7 +2436,7 @@ impl LamcoDisplayHandler {
             surface_id, "EGFX frame sender initialized for monitor"
         );
 
-        Some(sender)
+        Some((sender, !stale))
     }
 
     /// Output name for each captured stream, in `stream_info` order.
@@ -2764,7 +2787,7 @@ impl LamcoDisplayHandler {
         &self,
         frame_width: u32,
         frame_height: u32,
-    ) -> Option<EgfxFrameSender> {
+    ) -> Option<(EgfxFrameSender, bool)> {
         let gfx_handle = self.gfx_server_handle.read().await.clone()?;
         let event_tx = self.server_event_tx.read().await.clone()?;
 
@@ -2827,15 +2850,13 @@ impl LamcoDisplayHandler {
             };
             server.resize_with_monitors(frame_width as u16, frame_height as u16, vec![monitor]);
 
-            // Desktop = actual resolution, Surface = aligned resolution; the
-            // desktop size is what any later auto-sent ResetGraphics carries.
+            // A later auto-sent ResetGraphics carries the same visible size.
             server.set_output_dimensions(frame_width as u16, frame_height as u16);
             info!(
                 "EGFX desktop dimensions set: {}x{} (actual)",
                 frame_width, frame_height
             );
 
-            // Create surface with ALIGNED dimensions; ResetGraphics was sent above.
             if let Some(surface_id) = server.create_surface(frame_width as u16, frame_height as u16)
             {
                 info!(
@@ -2907,7 +2928,7 @@ impl LamcoDisplayHandler {
         );
         info!("EGFX frame sender initialized");
 
-        Some(sender)
+        Some((sender, reused.is_some()))
     }
 
     /// Update the desktop size
@@ -3641,7 +3662,6 @@ impl LamcoDisplayHandler {
                 pending_resize = true;
                 video_encoder = None;
                 padded_frame = Vec::new();
-                multicodec = None;
                 egfx_sender = None;
                 no_h264.reset();
                 force_first_frame = false;
@@ -4279,7 +4299,6 @@ impl LamcoDisplayHandler {
                                 // from the new stream triggers full re-init
                                 video_encoder = None;
                                 padded_frame = Vec::new();
-                                multicodec = None;
                                 egfx_sender = None;
                                 no_h264.reset();
                                 force_first_frame = false;
@@ -5326,9 +5345,9 @@ impl LamcoDisplayHandler {
                             video_encoder.as_ref().is_some_and(VideoEncoder::is_periodic_idr_due),
                             Instant::now(),
                         )
-                        && !egfx_sender
+                        && egfx_sender
                             .as_ref()
-                            .is_some_and(EgfxFrameSender::is_backpressured)
+                            .is_some_and(|sender| !sender.is_backpressured())
                         // A tile can stay due while its byte budget refills.
                         && (multicodec.is_none() || adaptive_fps.should_capture_frame())
                     {
@@ -5918,6 +5937,7 @@ impl LamcoDisplayHandler {
                 false
             };
             if needs_full_reinit {
+                multicodec = None;
                 // L1 RE-INIT — upstream ironrdp-egfx has now silently cleared
                 // server-side surface/frame state and re-armed reset_graphics_sent
                 // inside handle_capabilities_advertise (no DeleteSurface PDU emitted,
@@ -5993,7 +6013,6 @@ impl LamcoDisplayHandler {
                     // (Previous client's state is stale)
                     video_encoder = None;
                     padded_frame = Vec::new();
-                    multicodec = None;
                     egfx_sender = None;
                     no_h264.reset();
 
@@ -6007,7 +6026,7 @@ impl LamcoDisplayHandler {
                     info!("🎬 EGFX channel ready - initializing H.264 encoder (needs_init=true)");
                     iter_built_encoder = true;
 
-                    // Calculate aligned dimensions first (needed for encoder and surface)
+                    // Dimensions of the padded H.264 picture.
                     use crate::egfx::align_to_16;
                     let aligned_width = align_to_16(frame.width as u32) as u16;
                     let aligned_height = align_to_16(frame.height as u32) as u16;
@@ -6358,7 +6377,7 @@ impl LamcoDisplayHandler {
                             }
                         }
                     }
-                    if let Some(sender) = handler
+                    if let Some((sender, reused)) = handler
                         .setup_egfx_surface(node_id, frame.width, frame.height)
                         .await
                     {
@@ -6371,15 +6390,8 @@ impl LamcoDisplayHandler {
                         multicodec = (use_multicodec
                             && matches!(video_encoder, Some(VideoEncoder::Avc420(_))))
                         .then(|| {
-                            info!(
-                                "Multicodec: mixed frames on for this client ({}x{})",
-                                aligned_width, aligned_height
-                            );
-                            crate::multicodec::MulticodecEngine::new(
-                                self.config.egfx.multicodec.clone(),
-                                aligned_width as u16,
-                                aligned_height as u16,
-                            )
+                            let previous = multicodec.take().filter(|_| reused);
+                            self.multicodec_for_surface(&frame, previous)
                         });
                     }
                 }
@@ -7268,10 +7280,11 @@ impl LamcoDisplayHandler {
                 // rdpdo, ironrdp-web, minimal clients): set up the surface
                 // and send RemoteFX Progressive, or Planar or raw pixels to EGFX 8.0.
                 if needs_init
-                    && let Some(sender) = handler
+                    && let Some((sender, _)) = handler
                         .setup_egfx_surface(node_id, frame.width, frame.height)
                         .await
                 {
+                    multicodec = None;
                     egfx_sender = Some(sender);
                     handler
                         .egfx_needs_init
@@ -8572,6 +8585,40 @@ mod tests {
             Arc::new(ServiceRegistry::from_compositor(caps)),
             Arc::default(),
         )
+    }
+
+    #[tokio::test]
+    async fn mixed_regions_stop_at_the_visible_edge_of_a_padded_picture() {
+        let display = virtual_display();
+        let frame = VideoFrame::new(1, 58, 59, 58 * 4, lamco_pipewire::PixelFormat::BGRx, 1);
+        let mut mixed = display.multicodec_for_surface(&frame, None);
+        let mut pixels = [0u8; 64 * 64 * 4];
+        let start = Instant::now();
+        let first = mixed.plan(&pixels, 256, start, Duration::ZERO, false);
+        assert_eq!(first.h264_regions.len(), 1);
+        let region = first.h264_regions[0];
+        assert_eq!((region.width, region.height), (58, 59));
+        mixed.committed(&first, true, start);
+
+        // A change in the padding leaves the visible tile ready for refresh.
+        pixels[58 * 4] = 1;
+        pixels[59 * 256] = 1;
+        let settled = start + Duration::from_millis(250);
+        let refresh = mixed.plan(&pixels, 256, settled, Duration::ZERO, false);
+        assert_eq!(refresh.lossless.len(), 1);
+        assert_eq!(refresh.lossless[0].rect, region);
+        mixed.committed(&refresh, false, settled);
+
+        let mut attached = display.multicodec_for_surface(&frame, Some(mixed));
+        let first = attached.plan(&pixels, 256, settled, Duration::ZERO, false);
+        assert_eq!(first.h264_regions, [region]);
+        attached.committed(&first, true, settled);
+        let later = settled + Duration::from_millis(250);
+        let next = attached.plan(&pixels, 256, later, Duration::ZERO, false);
+        assert_eq!(
+            next.lossless[0].clearcodec[1],
+            refresh.lossless[0].clearcodec[1].wrapping_add(1)
+        );
     }
 
     #[tokio::test]
