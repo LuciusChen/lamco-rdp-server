@@ -101,8 +101,8 @@ fn bgra_to_y_plane(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
-        if is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 detected at runtime
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: Both required CPU features were detected above.
             unsafe {
                 bgra_to_y_plane_avx2(
                     bgra, y_plane, width, height, kr, kg, kb, y_scale, y_offset, y_min, y_max,
@@ -165,7 +165,7 @@ fn bgra_to_y_plane_scalar(
 
 /// AVX2-optimized Y plane: processes 8 pixels per iteration
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 #[expect(
     clippy::too_many_arguments,
     reason = "BT.601/709 conversion coefficients and the studio-swing clamp bounds are\n              passed positionally so the SIMD and scalar kernels share one signature;\n              boxing them into a struct would add an indirection to a per-pixel hot path"
@@ -185,12 +185,13 @@ unsafe fn bgra_to_y_plane_avx2(
 ) {
     use std::arch::x86_64::{
         __m128i, _mm_packs_epi32, _mm_packus_epi16, _mm_storel_epi64, _mm256_add_ps,
-        _mm256_castsi256_si128, _mm256_cvtps_epi32, _mm256_extracti128_si256, _mm256_fmadd_ps,
-        _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_set1_ps,
+        _mm256_and_si256, _mm256_castsi256_si128, _mm256_cvtepi32_ps, _mm256_cvtps_epi32,
+        _mm256_extracti128_si256, _mm256_fmadd_ps, _mm256_loadu_si256, _mm256_max_ps,
+        _mm256_min_ps, _mm256_mul_ps, _mm256_set1_epi32, _mm256_set1_ps, _mm256_srli_epi32,
     };
 
-    // SAFETY: caller guarantees AVX2 is available via is_x86_feature_detected!
-    // All intrinsics operate on stack-local arrays with bounds-checked indices.
+    // SAFETY: The caller checks AVX2 and FMA. Each unaligned load reads one
+    // bounds-checked 32-byte slice. The store writes eight bytes to out_bytes.
     unsafe {
         let scale_div = y_scale / 255.0;
         let vkr = _mm256_set1_ps(kr * scale_div);
@@ -207,19 +208,12 @@ unsafe fn bgra_to_y_plane_avx2(
         for i in (0..simd_end).step_by(pixels_per_iter) {
             let base = i * 4;
 
-            // Extract B, G, R channels from 8 BGRA pixels into separate float vectors
-            let mut r_arr = [0f32; 8];
-            let mut g_arr = [0f32; 8];
-            let mut b_arr = [0f32; 8];
-            for j in 0..8 {
-                b_arr[j] = bgra[base + j * 4] as f32;
-                g_arr[j] = bgra[base + j * 4 + 1] as f32;
-                r_arr[j] = bgra[base + j * 4 + 2] as f32;
-            }
-
-            let vr = _mm256_loadu_ps(r_arr.as_ptr());
-            let vg = _mm256_loadu_ps(g_arr.as_ptr());
-            let vb = _mm256_loadu_ps(b_arr.as_ptr());
+            // Each 32-bit lane holds one BGRA pixel.
+            let pixels = _mm256_loadu_si256(bgra[base..base + 32].as_ptr().cast());
+            let mask = _mm256_set1_epi32(255);
+            let vb = _mm256_cvtepi32_ps(_mm256_and_si256(pixels, mask));
+            let vg = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32::<8>(pixels), mask));
+            let vr = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32::<16>(pixels), mask));
 
             // Y = offset + scale * (kr*R + kg*G + kb*B) / 255
             let mut vy = _mm256_mul_ps(vkr, vr);
@@ -359,8 +353,7 @@ unsafe fn bgra_to_y_plane_neon(
     }
 }
 
-/// UV plane with 2x2 chroma subsampling (scalar, since the 2x2 averaging
-/// pattern doesn't vectorize as cleanly and UV is 1/4 the size of Y)
+/// Average each complete 2x2 block before computing its interleaved UV pair.
 #[expect(
     clippy::too_many_arguments,
     reason = "BT.601/709 conversion coefficients and the studio-swing clamp bounds are\n              passed positionally so the SIMD and scalar kernels share one signature;\n              boxing them into a struct would add an indirection to a per-pixel hot path"
@@ -378,27 +371,34 @@ fn bgra_to_uv_plane(
     uv_min: u8,
     uv_max: u8,
 ) {
-    let uv_width = width / 2;
-
-    for y in 0..height / 2 {
-        for x in 0..uv_width {
-            // Average 2x2 block for chroma subsampling
-            let mut b_sum = 0f32;
-            let mut g_sum = 0f32;
-            let mut r_sum = 0f32;
-
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let src_idx = ((y * 2 + dy) * width + (x * 2 + dx)) * 4;
-                    b_sum += bgra[src_idx] as f32;
-                    g_sum += bgra[src_idx + 1] as f32;
-                    r_sum += bgra[src_idx + 2] as f32;
-                }
-            }
-
-            let b = b_sum / 4.0;
-            let g = g_sum / 4.0;
-            let r = r_sum / 4.0;
+    let stride = width * 4;
+    let row_bytes = (width / 2) * 2;
+    if row_bytes == 0 {
+        return;
+    }
+    for (rows, uv) in bgra
+        .chunks_exact(2 * stride)
+        .zip(uv_plane.chunks_exact_mut(row_bytes))
+        .take(height / 2)
+    {
+        let (top, bottom) = rows.split_at(stride);
+        let (top, _) = top.as_chunks::<8>();
+        let (bottom, _) = bottom.as_chunks::<8>();
+        let (uv, _) = uv.as_chunks_mut::<2>();
+        for ((a, b), out) in top.iter().zip(bottom).zip(uv) {
+            let a = u64::from_le_bytes(*a);
+            let b = u64::from_le_bytes(*b);
+            // Sum both rows, then both columns. Each channel needs at most
+            // 10 bits (4 * 255), so the blue and red sums can share a word.
+            let sum = |mask: u64| {
+                let pairs = (a & mask) + (b & mask);
+                pairs as u32 + (pairs >> 32) as u32
+            };
+            let br = sum(0x00ff_00ff_00ff_00ff);
+            let green = sum(0x0000_ff00_0000_ff00);
+            let b = (br & 0xffff) as f32 / 4.0;
+            let g = (green >> 8) as f32 / 4.0;
+            let r = (br >> 16) as f32 / 4.0;
 
             // Normalized luma for chroma offset calculation
             let y_norm = (kr * r + (1.0 - kr - kb) * g + kb * b) / 255.0;
@@ -407,9 +407,8 @@ fn bgra_to_uv_plane(
             let u_val = uv_center + (uv_scale / 2.0) * (b / 255.0 - y_norm) / (1.0 - kb);
             let v_val = uv_center + (uv_scale / 2.0) * (r / 255.0 - y_norm) / (1.0 - kr);
 
-            let uv_idx = (y * uv_width + x) * 2;
-            uv_plane[uv_idx] = u_val.clamp(uv_min as f32, uv_max as f32) as u8;
-            uv_plane[uv_idx + 1] = v_val.clamp(uv_min as f32, uv_max as f32) as u8;
+            out[0] = u_val.clamp(uv_min as f32, uv_max as f32) as u8;
+            out[1] = v_val.clamp(uv_min as f32, uv_max as f32) as u8;
         }
     }
 }
@@ -478,6 +477,27 @@ mod tests {
             dispatched, scalar,
             "SIMD-dispatched Y-plane output must match the scalar reference for every pixel"
         );
+    }
+
+    #[test]
+    fn chroma_averages_adjacent_blocks_without_crossing_rows() {
+        // Two blocks averaging BGR (64, 96, 160) and (252, 32, 96).
+        // An unpaired column and row contribute no chroma.
+        let mut pixels = [[255; 4]; 15];
+        pixels[..4].copy_from_slice(&[
+            [0, 0, 128, 0],
+            [128, 128, 192, 255],
+            [255, 0, 64, 0],
+            [249, 32, 128, 255],
+        ]);
+        pixels[5..9].copy_from_slice(&[
+            [32, 64, 65, 255],
+            [96, 192, 255, 0],
+            [253, 64, 32, 255],
+            [251, 32, 160, 0],
+        ]);
+        let frame = bgra_to_nv12(pixels.as_flattened(), 5, 3, &ColorSpaceConfig::BT709_FULL);
+        assert_eq!(&frame[15..], &[104, 161, 230, 149]);
     }
 
     #[test]
