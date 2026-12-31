@@ -228,6 +228,47 @@ pub struct VaapiEncoder {
     pack_slice_header: bool,
 }
 
+/// VAImage can pad rows and leave a gap between the luma and chroma planes.
+fn copy_nv12(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    pitches: [usize; 2],
+    offsets: [usize; 2],
+) -> HardwareEncoderResult<()> {
+    let invalid = || HardwareEncoderError::EncodeFailed("Invalid NV12 image layout".into());
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(invalid());
+    }
+    let y_len = width.checked_mul(height).ok_or_else(invalid)?;
+    let len = y_len.checked_add(y_len / 2).ok_or_else(invalid)?;
+    let src = src.get(..len).ok_or_else(invalid)?;
+    if pitches == [width; 2] && offsets == [0, y_len] {
+        dst.get_mut(..len).ok_or_else(invalid)?.copy_from_slice(src);
+        return Ok(());
+    }
+
+    let (y, uv) = src.split_at(y_len);
+    for ((plane, pitch), offset) in [y, uv].into_iter().zip(pitches).zip(offsets) {
+        if pitch < width {
+            return Err(invalid());
+        }
+        let last = (plane.len() / width - 1)
+            .checked_mul(pitch)
+            .ok_or_else(invalid)?;
+        let end = last.checked_add(width).ok_or_else(invalid)?;
+        let rows = dst
+            .get_mut(offset..)
+            .and_then(|p| p.get_mut(..end))
+            .ok_or_else(invalid)?;
+        for (row, data) in rows.chunks_mut(pitch).zip(plane.chunks_exact(width)) {
+            row[..width].copy_from_slice(data);
+        }
+    }
+    Ok(())
+}
+
 /// What the driver offers for an encode config attribute of `profile`, as
 /// its bit mask; `None` when it can't say or offers nothing.
 fn offered(
@@ -649,21 +690,22 @@ impl VaapiEncoder {
         )
         .map_err(|e| HardwareEncoderError::EncodeFailed(format!("Failed to create image: {e}")))?;
 
-        let image_data = image.as_mut();
-        // image_data is routinely larger than nv12_data (VA-API row-stride
-        // padding) -- only the reverse is an actual truncation risk.
-        if nv12_data.len() > image_data.len() {
-            warn!(
-                frame_count = self.frame_count,
-                nv12_len = nv12_data.len(),
-                image_len = image_data.len(),
-                "vaapi diag: NV12 upload truncated -- source frame larger than VA image buffer"
-            );
+        let layout = image.image();
+        if layout.num_planes != 2 {
+            return Err(HardwareEncoderError::EncodeFailed(
+                "Expected two NV12 planes".into(),
+            ));
         }
-        let copy_len = nv12_data.len().min(image_data.len());
-        image_data[..copy_len].copy_from_slice(&nv12_data[..copy_len]);
-        // Image dropped here, which triggers vaPutImage to upload to surface
-        Ok(())
+        let pitches = [layout.pitches[0] as usize, layout.pitches[1] as usize];
+        let offsets = [layout.offsets[0] as usize, layout.offsets[1] as usize];
+        copy_nv12(
+            nv12_data,
+            image.as_mut(),
+            width as usize,
+            height as usize,
+            pitches,
+            offsets,
+        )
     }
 
     /// Shared VA-API encode core: upload one NV12 frame and encode it with the
@@ -1541,6 +1583,40 @@ impl VaapiEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nv12_upload_respects_both_pitches_and_offsets() {
+        let src: Vec<u8> = (0..24).collect();
+        let mut dst = [255; 43];
+        copy_nv12(&src, &mut dst, 4, 4, [6, 8], [3, 31]).unwrap();
+
+        let mut expected = [255; 43];
+        for (row, offset) in [3, 9, 15, 21, 31, 39].into_iter().enumerate() {
+            expected[offset..offset + 4].copy_from_slice(&src[row * 4..row * 4 + 4]);
+        }
+        assert_eq!(dst, expected);
+    }
+
+    #[test]
+    fn packed_nv12_upload_leaves_trailing_bytes_alone() {
+        let mut dst = [255; 25];
+        copy_nv12(&[0; 24], &mut dst, 4, 4, [4; 2], [0, 16]).unwrap();
+        assert_eq!(&dst[..24], &[0; 24]);
+        assert_eq!(dst[24], 255);
+    }
+
+    #[test]
+    fn nv12_upload_rejects_short_rows_and_truncated_planes() {
+        let mut dst = [0; 24];
+        for (pitches, offsets) in [
+            ([4, 3], [0, 16]),
+            ([4, 4], [0, 17]),
+            ([usize::MAX, 4], [0, 16]),
+        ] {
+            assert!(copy_nv12(&[0; 24], &mut dst, 4, 4, pitches, offsets).is_err());
+        }
+        assert!(copy_nv12(&[0; 23], &mut dst, 4, 4, [4; 2], [0, 16]).is_err());
+    }
 
     /// Mesa needs the slice header packed (bug 39); Intel's iHD writes its
     /// own and garbled ours (bug d26eb3eb).
