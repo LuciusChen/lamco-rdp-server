@@ -96,6 +96,27 @@ use crate::input::{
 /// AINPUT wheel values are RDP wheel units scaled by this (16.16 fixed point).
 const AINPUT_WHEEL_SCALE: i32 = 0x10000;
 
+// AINPUT reports wheel units in 16.16 format. On wlroots one notch
+// spans 15 logical pixels. Carry fractions smaller than wl_fixed_t
+// between samples so a slow gesture travels as far as a fast one.
+#[derive(Default)]
+struct ScrollRemainder {
+    x: i32,
+    y: i32,
+}
+
+impl ScrollRemainder {
+    fn sample(&mut self, x: i32, y: i32) -> (f64, f64) {
+        fn axis(value: i32, remainder: &mut i32) -> f64 {
+            const STEP: i64 = 2048; // 65536 * (120 / 15) / 256
+            let sum = i64::from(value) + i64::from(*remainder);
+            *remainder = (sum % STEP) as i32;
+            (sum / STEP) as f64 / 256.0
+        }
+        (axis(x, &mut self.x), -axis(y, &mut self.y))
+    }
+}
+
 /// Map a Unicode code point to an evdev keycode and whether Shift is needed.
 /// Covers printable ASCII (0x20-0x7E) on US QWERTY layout.
 fn unicode_to_evdev(cp: u16) -> Option<(u32, bool)> {
@@ -475,6 +496,8 @@ impl LamcoInputHandler {
             let mut keyboard_batch = Vec::with_capacity(16);
             let mut mouse_batch = Vec::with_capacity(16);
             let mut touch_batch = Vec::with_capacity(16);
+            let mut scroll = ScrollRemainder::default();
+            let mut scroll_end = None;
             let mut last_flush = Instant::now();
             let batch_interval = tokio::time::Duration::from_millis(10);
 
@@ -515,6 +538,16 @@ impl LamcoInputHandler {
 
             loop {
                 tokio::select! {
+                    // RDP wheel input has no end event. The wlr backend
+                    // turns a zero vector into wl_pointer.axis_stop.
+                    () = tokio::time::sleep_until(scroll_end.unwrap_or_else(tokio::time::Instant::now)),
+                        if scroll_end.is_some() && mouse_batch.is_empty() => {
+                        scroll_end = None;
+                        scroll = ScrollRemainder::default();
+                        if session_handle_clone.session_type() == crate::session::SessionType::PortalGeneric {
+                            let _ = session_handle_clone.notify_pointer_axis(0.0, 0.0).await;
+                        }
+                    }
                     Some(event) = input_rx.recv() => {
                         // Whatever the client just did is about to change the screen:
                         // take every captured frame again, so the first change isn't
@@ -607,11 +640,17 @@ impl LamcoInputHandler {
                             );
                         }
                         for mouse_event in coalesced {
+                            if matches!(mouse_event, IronMouseEvent::VerticalScroll { .. }
+                                | IronMouseEvent::HorizontalScroll { .. } | IronMouseEvent::Scroll { .. })
+                                && session_handle_clone.session_type() == crate::session::SessionType::PortalGeneric {
+                                scroll_end = Some(tokio::time::Instant::now() + tokio::time::Duration::from_millis(100));
+                            }
                             if let Err(e) = Self::handle_mouse_event_impl(
                                 &session_handle_clone,
                                 &mouse_clone,
                                 &coord_clone,
                                 mouse_event,
+                                &mut scroll,
                                 primary_stream.load(Ordering::Acquire)
                             ).await {
                                 let count = consecutive_mouse_errors.fetch_add(1, Ordering::Relaxed) + 1;
@@ -983,6 +1022,7 @@ impl LamcoInputHandler {
         mouse_handler: &Arc<Mutex<MouseHandler>>,
         coordinate_transformer: &Arc<Mutex<CoordinateTransformer>>,
         event: IronMouseEvent,
+        scroll: &mut ScrollRemainder,
         stream_id: u32,
     ) -> Result<(), InputError> {
         let mut mouse = mouse_handler.lock().await;
@@ -1192,6 +1232,16 @@ impl LamcoInputHandler {
                 // 16.16 fixed point (client/common/client.c); unscaled, one
                 // notch replays as 65536 detents. Same sign convention as the
                 // RDP wheel, so the vertical axis flips as above.
+                if session_handle.session_type() == crate::session::SessionType::PortalGeneric {
+                    let (dx, dy) = scroll.sample(x, y);
+                    if dx != 0.0 || dy != 0.0 {
+                        session_handle
+                            .stage_pointer_axis(dx, dy)
+                            .await
+                            .map_err(input_injection_err)?;
+                    }
+                    return Ok(());
+                }
                 let dx = x / AINPUT_WHEEL_SCALE;
                 let dy = -(y / AINPUT_WHEEL_SCALE);
                 trace!(x, y, dx, dy, "AINPUT wheel");
@@ -1445,6 +1495,22 @@ impl ironrdp_server::ConnectionHandler for KeyboardLayoutConnectionHandler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fractional_scroll_conserves_distance_and_direction() {
+        let mut scroll = super::ScrollRemainder::default();
+        let mut distance = (0., 0.);
+        for _ in 0..1024 {
+            let (dx, dy) = scroll.sample(512, -1024);
+            distance.0 += dx;
+            distance.1 += dy;
+        }
+        assert_eq!(distance, (1., 2.));
+        assert_eq!(scroll.sample(-120 << 16, 120 << 16), (-15., -15.));
+        assert_eq!(scroll.sample(1024, -1024), (0., 0.));
+        assert_eq!(scroll.sample(-1024, 1024), (0., 0.));
+        assert_eq!(scroll.sample(i32::MIN, i32::MIN), (-4096., 4096.));
+    }
+
     use super::{CoordinateTransformer, MonitorInfo, locate_on_output};
 
     fn output(node_id: u32, x: u32, width: u32, primary: bool) -> MonitorInfo {
