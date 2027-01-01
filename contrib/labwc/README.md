@@ -72,10 +72,9 @@ verify both are released before reconnecting.
 ## Restart Lamco without closing applications
 
 [headless-session](headless-session) runs a command on a separate labwc
-desktop. Applications stay open on `HEADLESS-1` until the command exits,
-even if Lamco stops. Both desktops share the same Unix account. The
-private session bus has no service activation, so a failed capture
-cannot start a desktop picker.
+desktop. Restarting Lamco leaves applications open on `HEADLESS-1`.
+Both desktops share the same Unix account. The private session bus has
+no service activation, so a failed capture cannot start a desktop picker.
 
 Install `wlr-randr`, `dbus-run-session` and `setsid` alongside labwc.
 Use the same build and a separate `headless.toml` with the usual listener,
@@ -84,6 +83,7 @@ certificate and authentication settings.
 ```toml
 [server]
 desktop_session = "at-start"
+release_when_idle = false
 unlock_on_sign_in = false
 
 [capture]
@@ -97,15 +97,26 @@ dpi_aware = false
 
 [input]
 enable_touch = false
+
+[audio]
+enabled = false
+
+[audio_input]
+enabled = false
+
+[clipboard]
+enabled = false
 ```
 
-Start capture before the first connection so the client can request
-resolution changes. Set the scale on the host. This backend supports
-keyboard and pointer input only.
+Capture starts before the first connection so the client can request
+resolution changes. Set the scale on the host and use keyboard and
+pointer input. The restart test kept an unsaved Emacs buffer open with
+audio and clipboard disabled.
 
 The example uses `foot`. Connect, type in the remote terminal, then press
 Enter in the terminal that started the session. Reconnect to the same window.
-Ctrl-D at the prompt ends the desktop and closes its applications.
+Ctrl-D at the prompt sends SIGTERM to the session's process group.
+Processes that leave the group or ignore SIGTERM may stay running.
 
 ```sh
 contrib/labwc/headless-session sh -c '
