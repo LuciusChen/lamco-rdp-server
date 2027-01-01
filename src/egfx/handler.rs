@@ -263,9 +263,6 @@ impl LamcoGraphicsHandler {
     /// reading the same fields.
     fn sync_shared_state(&self) {
         if let Some(ref shared) = self.shared_state {
-            shared
-                .is_ready
-                .store(self.ready.load(Ordering::Acquire), Ordering::Release);
             shared.client_supports_avc420.store(
                 self.avc420_enabled.load(Ordering::Acquire),
                 Ordering::Release,
@@ -274,13 +271,13 @@ impl LamcoGraphicsHandler {
                 self.avc444_enabled.load(Ordering::Acquire),
                 Ordering::Release,
             );
-            shared
-                .has_surface
-                .store(self.has_surface.load(Ordering::Acquire), Ordering::Release);
             shared.primary_surface_id.store(
                 self.primary_surface_id.load(Ordering::Acquire),
                 Ordering::Release,
             );
+            shared
+                .has_surface
+                .store(self.has_surface.load(Ordering::Acquire), Ordering::Release);
             shared.needs_android_pointer_updates.store(
                 self.needs_android_pointer_updates.load(Ordering::Acquire),
                 Ordering::Release,
@@ -292,6 +289,11 @@ impl LamcoGraphicsHandler {
                 self.takes_progressive.load(Ordering::Acquire),
                 Ordering::Release,
             );
+            // The display loop can choose its encoder as soon as it sees
+            // is_ready. Publish the negotiated codecs before opening that gate.
+            shared
+                .is_ready
+                .store(self.ready.load(Ordering::Acquire), Ordering::Release);
         }
     }
 
@@ -349,6 +351,7 @@ impl GraphicsPipelineHandler for LamcoGraphicsHandler {
             self.primary_surface_id.store(0, Ordering::Release);
 
             if let Some(ref shared) = self.shared_state {
+                shared.is_ready.store(false, Ordering::Release);
                 shared.needs_full_reinit.store(true, Ordering::Release);
                 // Also propagate the local reset to SharedHandlerState now,
                 // before on_ready's sync_shared_state runs — otherwise that
@@ -627,8 +630,16 @@ impl GraphicsPipelineHandler for LamcoGraphicsHandler {
             self.avc444_enabled.load(Ordering::Acquire),
             self.has_surface.load(Ordering::Acquire),
         );
+        if let Some(ref shared) = self.shared_state {
+            shared.is_ready.store(false, Ordering::Release);
+        }
         self.ready.store(false, Ordering::Release);
         self.avc420_enabled.store(false, Ordering::Release);
+        self.avc444_enabled.store(false, Ordering::Release);
+        self.mixes_codecs.store(false, Ordering::Release);
+        self.takes_progressive.store(false, Ordering::Release);
+        self.needs_android_pointer_updates
+            .store(false, Ordering::Release);
         self.has_surface.store(false, Ordering::Release);
         // Sync to shared state - channel closed
         self.sync_shared_state();
@@ -796,6 +807,39 @@ mod tests {
                 !handler.needs_android_pointer_updates(),
                 "{negotiated:?} should NOT have set needs_android_pointer_updates"
             );
+        }
+    }
+
+    #[test]
+    fn mixed_frames_follow_the_current_channel() {
+        let shared = Arc::new(SharedHandlerState::new());
+        let mut handler = LamcoGraphicsHandler::with_shared_state_and_quirks(
+            2202,
+            1179,
+            Arc::clone(&shared),
+            false,
+        );
+        let mixed = CapabilitySet::V10_4 {
+            flags: CapabilitiesV104Flags::empty(),
+        };
+        let older = CapabilitySet::V10_3 {
+            flags: CapabilitiesV103Flags::empty(),
+        };
+        let disabled = CapabilitySet::V10_4 {
+            flags: CapabilitiesV104Flags::AVC_DISABLED,
+        };
+        for (caps, expected) in [
+            (&mixed, true),
+            (&older, false),
+            (&disabled, false),
+            (&mixed, true),
+        ] {
+            handler.on_ready(caps);
+            assert!(shared.is_ready.load(Ordering::Acquire));
+            assert_eq!(shared.client_mixes_codecs.load(Ordering::Acquire), expected);
+            handler.on_close();
+            assert!(!shared.is_ready.load(Ordering::Acquire));
+            assert!(!shared.client_mixes_codecs.load(Ordering::Acquire));
         }
     }
 
