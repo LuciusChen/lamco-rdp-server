@@ -207,6 +207,20 @@ impl SessionHandle for LateSession {
         }
     }
 
+    async fn commit_touch_frame(&self) -> Result<()> {
+        match self.input() {
+            Some(session) => session.commit_touch_frame().await,
+            None => Ok(()),
+        }
+    }
+
+    async fn reset_touch(&self) -> Result<()> {
+        match self.input() {
+            Some(session) => session.reset_touch().await,
+            None => Ok(()),
+        }
+    }
+
     async fn notify_touch_down(&self, stream_id: u32, slot: u32, x: f64, y: f64) -> Result<()> {
         match self.input() {
             Some(session) => session.notify_touch_down(stream_id, slot, x, y).await,

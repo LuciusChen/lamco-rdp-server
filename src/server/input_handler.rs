@@ -359,6 +359,7 @@ pub enum InputEvent {
     /// unlike a mouse Move, a touch frame can carry a DOWN or UP transition
     /// whose loss would desync the per-contact state machine.
     Touch(TouchEventPdu),
+    ResetTouch,
 }
 
 /// Coalesce consecutive Move and RelMove events in a mouse-event batch.
@@ -565,6 +566,11 @@ impl LamcoInputHandler {
                             InputEvent::Touch(pdu) => {
                                 trace!("📥 Input queue: received touch frame");
                                 touch_batch.push(pdu);
+                            }
+                            InputEvent::ResetTouch => {
+                                touch_batch.clear();
+                                touch_clone.lock().await.reset();
+                                let _ = session_handle_clone.reset_touch().await;
                             }
                         }
                     }
@@ -808,6 +814,9 @@ impl LamcoInputHandler {
 
         {
             let mut touch = self.touch_handler.lock().await;
+            if let Err(e) = self.session_handle.reset_touch().await {
+                warn!("Could not clear active contacts: {e}");
+            }
             touch.reset();
             debug!("Touch handler state reset");
         }
@@ -1306,6 +1315,10 @@ impl LamcoInputHandler {
                     None => {}
                 }
             }
+            session_handle
+                .commit_touch_frame()
+                .await
+                .map_err(input_injection_err)?;
         }
 
         Ok(())

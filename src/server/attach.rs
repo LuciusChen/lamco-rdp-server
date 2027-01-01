@@ -39,6 +39,9 @@ pub(super) type PortalSession = Arc<
 /// the session is lost and can be opened anew with the stored permission.
 #[derive(Clone)]
 pub(super) struct AttachContext {
+    #[cfg(feature = "portal-generic")]
+    pub virtual_output:
+        Option<Arc<crate::session::strategies::portal_generic::virtual_output::VirtualOutput>>,
     pub config: Arc<Config>,
     pub capabilities: crate::compositor::CompositorCapabilities,
     pub service_registry: Arc<ServiceRegistry>,
@@ -315,8 +318,31 @@ async fn create_session(
         .into());
     }
 
-    // View-only mode: bypass strategy selector and use ScreenCast-only directly
-    let strategy: Box<dyn crate::session::SessionStrategy> = if config.server.view_only {
+    let capture_pacing_fps = config
+        .video
+        .target_fps
+        .max(config.performance.adaptive_fps.max_fps);
+    let strategy: Box<dyn crate::session::SessionStrategy> = if config.capture.labwc_virtual_output
+    {
+        #[cfg(not(feature = "portal-generic"))]
+        anyhow::bail!("labwc virtual output needs portal-generic");
+        #[cfg(feature = "portal-generic")]
+        {
+            anyhow::ensure!(
+                !config.server.view_only,
+                "labwc virtual output needs an interactive session"
+            );
+            Box::new(
+                crate::session::strategies::PortalGenericStrategy::new(Some(capture_pacing_fps))
+                    .with_paint_cursor(cursor_mode != crate::session::strategy::CursorMode::Hidden)
+                    .with_virtual_output(
+                        ctx.virtual_output
+                            .clone()
+                            .context("nested labwc unavailable")?,
+                    ),
+            )
+        }
+    } else if config.server.view_only {
         info!("View-only mode requested via configuration");
         Box::new(
             crate::session::strategies::ScreenCastOnlyStrategy::with_cursor_modes(
@@ -342,14 +368,6 @@ async fn create_session(
             config.input.effective_protocol(),
             capabilities.compositor,
         );
-
-        // Capture-request pacing ceiling for the portal-generic strategy: the higher of the two
-        // fps knobs the GUI exposes, so capture pacing never becomes the bottleneck below
-        // whichever one the downstream frame-rate regulation actually wants to use.
-        let capture_pacing_fps = config
-            .video
-            .target_fps
-            .max(config.performance.adaptive_fps.max_fps);
 
         let configured_record_mode = crate::mutter::session_manager::RecordMode::from_config(
             &config.capture.gnome_record_mode,
@@ -428,6 +446,8 @@ async fn create_session(
     };
     let session = match created {
         Ok(handle) => handle,
+        // A desktop picker could expose a physical monitor instead.
+        Err(e) if config.capture.labwc_virtual_output => return Err(e),
         // Asking a person who just said no to remote control for a view-only share instead
         // doesn't take the answer (design 16).
         Err(declined) if permission_declined(&declined) => {

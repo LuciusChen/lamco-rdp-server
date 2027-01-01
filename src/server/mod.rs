@@ -882,6 +882,17 @@ impl LamcoRdpServer {
     pub async fn new(config: Config) -> Result<Self> {
         info!("Initializing server");
         let config = Arc::new(config);
+        #[cfg(feature = "portal-generic")]
+        let virtual_output = if config.capture.labwc_virtual_output {
+            Some(
+                crate::session::strategies::portal_generic::virtual_output::VirtualOutput::start(
+                    config.input.enable_touch,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         // Which process serves the Wayland socket, so a lost capture session can later be told
         // apart from a lost compositor (bug 47).
         #[cfg(feature = "wayland")]
@@ -1237,6 +1248,14 @@ impl LamcoRdpServer {
             Arc::clone(&client_active_flag),
         ));
 
+        // IronRDP decides which channels to offer before an on-connect
+        // capture exists. The virtual output has a known resize path.
+        let resize_virtual_output =
+            config.capture.labwc_virtual_output && output_control && config.display.allow_resize;
+        if resize_virtual_output {
+            display_handler.set_offers_display_control(true);
+        }
+
         display_handler
             .set_health_reporter(health_reporter.clone())
             .await;
@@ -1447,6 +1466,12 @@ impl LamcoRdpServer {
         let handler_builder = handler_builder
             .with_input_handler(input_handler.clone())
             .with_display_handler((*display_handler).clone())
+            .with_honor_client_desktop_size(resize_virtual_output.then_some(
+                ironrdp_server::DesktopSize {
+                    width: 3840,
+                    height: 3840,
+                },
+            ))
             .with_bitmap_codecs(codecs)
             .with_cliprdr_factory(clipboard_factory)
             .with_gfx_factory(offered_gfx_factory(config.egfx.enabled, gfx_factory))
@@ -1490,6 +1515,8 @@ impl LamcoRdpServer {
         let portal_session = Arc::new(parking_lot::Mutex::new(None));
         let attach_failure: Arc<parking_lot::Mutex<Option<anyhow::Error>>> = Arc::default();
         let pending_attach = attach::AttachContext {
+            #[cfg(feature = "portal-generic")]
+            virtual_output,
             config: Arc::clone(&config),
             capabilities,
             service_registry,
@@ -1714,6 +1741,11 @@ impl LamcoRdpServer {
         // The desktop session is created beside the accept loop, so clients can connect while
         // its permission dialog waits; a decline or failure ends the server with its reason.
         let attach_failure = Arc::clone(&self.attach_failure);
+        #[cfg(feature = "portal-generic")]
+        let nested = self
+            .pending_attach
+            .as_ref()
+            .and_then(|ctx| ctx.virtual_output.clone());
         if let Some(pending) = self.pending_attach.take() {
             spawn_unlock_at_sign_in(
                 Arc::clone(&pending.client_active),
@@ -1773,8 +1805,19 @@ impl LamcoRdpServer {
             });
         }
 
-        let mut result =
-            crate::transport::AcceptDispatcher::run(deployment, &mut self.rdp_server).await;
+        let accept = crate::transport::AcceptDispatcher::run(deployment, &mut self.rdp_server);
+        #[cfg(feature = "portal-generic")]
+        let accept = async {
+            if let Some(output) = nested {
+                tokio::select! {
+                    result = accept => result,
+                    () = output.closed() => Err(anyhow::anyhow!("nested labwc stopped")),
+                }
+            } else {
+                accept.await
+            }
+        };
+        let mut result = accept.await;
         if let Some(failure) = attach_failure.lock().take() {
             result = Err(failure);
         }
@@ -2186,17 +2229,21 @@ async fn release_while_idle(
 
 /// Let the desktop session go while nobody's connected. Only a portal session is let go (libei,
 /// portal-token, view-only), since those are what put a sharing indicator on the desktop, and only
-/// with one output; GNOME's direct route is opened per connection already. Returns whether it was.
+/// with one output. A nested desktop keeps its applications but releases capture.
 async fn release_desktop(ctx: &attach::AttachContext) -> bool {
     use crate::session::strategy::SessionType;
     let Some(session) = ctx.late_session.get() else {
         return false;
     };
     let session_type = session.session_type();
-    if !matches!(
-        session_type,
-        SessionType::Libei | SessionType::Portal | SessionType::ScreenCastOnly
-    ) {
+    let virtual_output =
+        ctx.config.capture.labwc_virtual_output && session_type == SessionType::PortalGeneric;
+    if !virtual_output
+        && !matches!(
+            session_type,
+            SessionType::Libei | SessionType::Portal | SessionType::ScreenCastOnly
+        )
+    {
         info!(
             "The {session_type} session is kept while nobody's connected: It isn't a portal session"
         );
@@ -2219,7 +2266,7 @@ async fn release_desktop(ctx: &attach::AttachContext) -> bool {
     }
     ctx.late_session.detach();
     ctx.display_handler.release_capture().await;
-    if let Err(e) = session.close_capture().await {
+    if !virtual_output && let Err(e) = session.close_capture().await {
         debug!("The desktop session didn't close: {e:#}");
     }
     crate::login::gate().show_notice(attach::starting_notice());

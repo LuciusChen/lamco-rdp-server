@@ -154,11 +154,54 @@ impl OutputObserver {
         height: i32,
         refresh_mhz: i32,
     ) -> Result<()> {
+        self.request_mode_and_scale(
+            head_name,
+            width,
+            height,
+            (refresh_mhz > 0).then_some(refresh_mhz),
+            None,
+        )
+        .map(drop)
+    }
+
+    pub(crate) fn matches_mode_and_scale(
+        &self,
+        name: &str,
+        width: i32,
+        height: i32,
+        scale: Option<f64>,
+    ) -> bool {
+        let Backend::Wlr(outputs) = &self.0 else {
+            return false;
+        };
+        let state = outputs
+            .shared
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.heads.values().any(|head| {
+            head.info.name == name
+                && head.info.enabled
+                && head.info.current_mode.as_ref().is_some_and(|m| (m.width, m.height) == (width, height))
+                // Wayland reports scale in units of 1/256.
+                && scale.is_none_or(|wanted| head.scale.is_some_and(|actual| (actual - wanted).abs() < 1.0 / 256.0))
+        })
+    }
+
+    pub(crate) fn request_mode_and_scale(
+        &self,
+        head_name: &str,
+        width: i32,
+        height: i32,
+        refresh_mhz: Option<i32>,
+        scale: Option<f64>,
+    ) -> Result<Option<ZwlrOutputConfigurationV1>> {
         match &self.0 {
-            Backend::Wlr(outputs) => {
-                outputs.request_custom_mode(head_name, width, height, refresh_mhz)
-            }
-            Backend::Kde(outputs) => outputs.request_mode(head_name, width, height, refresh_mhz),
+            Backend::Wlr(outputs) => outputs
+                .request_custom_mode(head_name, width, height, refresh_mhz, scale)
+                .map(Some),
+            Backend::Kde(outputs) => outputs
+                .request_mode(head_name, width, height, refresh_mhz.unwrap_or_default())
+                .map(|()| None),
         }
     }
 }
@@ -194,8 +237,9 @@ impl WlrOutputs {
         head_name: &str,
         width: i32,
         height: i32,
-        refresh_mhz: i32,
-    ) -> Result<()> {
+        refresh_mhz: Option<i32>,
+        scale: Option<f64>,
+    ) -> Result<ZwlrOutputConfigurationV1> {
         let guard = self
             .shared
             .read()
@@ -210,7 +254,7 @@ impl WlrOutputs {
             .with_context(|| format!("no output head named {head_name}"))?;
         let head = entry.proxy.clone();
         let current_refresh = entry.info.current_mode.as_ref().map(|m| m.refresh_mhz);
-        let wanted_refresh = (0 < refresh_mhz).then_some(refresh_mhz).or(current_refresh);
+        let wanted_refresh = refresh_mhz.or(current_refresh);
         let advertised = pick_mode(
             entry.mode_by_id.iter().map(|(&id, mode)| (id, mode)),
             width,
@@ -225,12 +269,13 @@ impl WlrOutputs {
         });
         drop(guard);
 
-        // A custom mode always carries a rate. The protocol lets 0 mean "any", but cosmic-comp
-        // (0.1~1792508925) panics on it in its KMS backend and takes the session down, while the same
-        // size with a rate applies.
-        let custom_refresh = wanted_refresh
-            .filter(|&r| 0 < r)
-            .unwrap_or(FALLBACK_REFRESH_MHZ);
+        // The nested Wayland backend only accepts a custom mode with an explicit
+        // zero rate. A physical output needs a real rate (COSMIC can panic on 0).
+        let custom_refresh = refresh_mhz.unwrap_or_else(|| {
+            current_refresh
+                .filter(|&r| r > 0)
+                .unwrap_or(FALLBACK_REFRESH_MHZ)
+        });
         // Once a configuration is applied the observer records its mode as the head's current one
         // itself. Hyprland announces no mode object for a custom mode, so no current-mode event
         // follows. Sway reports a custom mode applied that it didn't take, and then sends no event
@@ -262,6 +307,9 @@ impl WlrOutputs {
                 (custom_refresh, "custom")
             }
         };
+        if let Some(scale) = scale {
+            cfg_head.set_scale(scale);
+        }
         config.apply();
         self.conn
             .flush()
@@ -269,7 +317,7 @@ impl WlrOutputs {
         info!(
             "[output_observer] requested {head_name} -> {width}x{height}@{requested_refresh}mHz ({kind} mode)"
         );
-        Ok(())
+        Ok(config)
     }
 }
 
@@ -300,6 +348,7 @@ fn pick_mode<'a>(
 struct HeadEntry {
     proxy: ZwlrOutputHeadV1,
     info: OutputHead,
+    scale: Option<f64>,
     /// mode proxy id -> mode, so `current_mode` (which references a mode object)
     /// can be resolved.
     mode_by_id: HashMap<u32, OutputMode>,
@@ -396,6 +445,7 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for OutputState {
                         HeadEntry {
                             proxy: head,
                             info: OutputHead::default(),
+                            scale: None,
                             mode_by_id: HashMap::new(),
                             mode_proxies: HashMap::new(),
                         },
@@ -444,6 +494,7 @@ impl Dispatch<ZwlrOutputHeadV1, ()> for OutputState {
             zwlr_output_head_v1::Event::Model { model } => entry.info.model = model,
             zwlr_output_head_v1::Event::Enabled { enabled } => entry.info.enabled = enabled != 0,
             zwlr_output_head_v1::Event::Position { x, y } => entry.info.position = (x, y),
+            zwlr_output_head_v1::Event::Scale { scale } => entry.scale = Some(scale),
             zwlr_output_head_v1::Event::Mode { mode } => {
                 state.mode_owner.insert(mode.id().protocol_id(), head_id);
                 entry

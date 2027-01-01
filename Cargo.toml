@@ -145,6 +145,7 @@ ironrdp-rdpeai = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa427
 # Wayland and Portal integration
 # -----------------------------------------------------------------------------
 wayland-client = { version = "0.31", optional = true }
+wayland-server = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
 wayland-protocols-misc = { version = "0.3", features = ["client"], optional = true }
 wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
@@ -295,7 +296,7 @@ wayland = ["dep:wayland-client", "wayland-protocols", "wayland-protocols-misc", 
 # libei sources its clipboard via Wayland data-control (the second Portal
 # session was retired), so it always needs wl-clipboard compiled in.
 libei = ["reis", "wl-clipboard"]
-portal-generic = ["xdg-desktop-portal-generic", "dep:evdev", "dep:wayland-client"]
+portal-generic = ["xdg-desktop-portal-generic", "dep:evdev", "dep:wayland-client", "dep:wayland-server", "wayland-protocols/server"]
 
 # Standalone Wayland data-control clipboard (ext-data-control / wlr-data-control)
 # Works with any session strategy. Native-only (blocked by security-context-v1 in Flatpak).

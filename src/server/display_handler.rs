@@ -188,6 +188,18 @@ struct ResizeRequest {
     monitors: Vec<MonitorResize>,
 }
 
+impl ResizeRequest {
+    fn single(width: u16, height: u16) -> Self {
+        Self {
+            monitors: vec![MonitorResize {
+                stream_index: 0,
+                width,
+                height,
+            }],
+        }
+    }
+}
+
 /// The newest resize request the pipeline hasn't taken yet.
 ///
 /// A client dragging a window edge sends a layout for every step, and the
@@ -767,6 +779,9 @@ pub struct LamcoDisplayHandler {
     clipboard_manager:
         Arc<RwLock<Option<Arc<tokio::sync::Mutex<crate::clipboard::ClipboardOrchestrator>>>>>,
 
+    /// Bitmap size offered before updates() identifies the connection.
+    initial_size: Option<DesktopSize>,
+
     /// Where request_layout() leaves the newest resize request. It never blocks:
     /// IronRDP calls request_layout() on the connection's task.
     resize_tx: ResizeSlot,
@@ -1294,6 +1309,7 @@ impl LamcoDisplayHandler {
             egfx_needs_init: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             input_handler: Arc::new(RwLock::new(None)),
             clipboard_manager: Arc::new(RwLock::new(None)),
+            initial_size: None,
             resize_tx,
             resize_rx: Arc::new(std::sync::Mutex::new(Some(resize_rx))),
             client_active,
@@ -1478,6 +1494,10 @@ impl LamcoDisplayHandler {
         #[cfg(feature = "wayland")]
         {
             *self.wayland_observers.rebuild.session.write() = None;
+        }
+        if self.config.capture.labwc_virtual_output {
+            self.attached
+                .store(false, std::sync::atomic::Ordering::Release);
         }
         let node = self.capture_node.load(std::sync::atomic::Ordering::Acquire);
         self.destroy_capture_stream(node).await;
@@ -1767,6 +1787,32 @@ impl LamcoDisplayHandler {
         info!("Input handler reference set for reconnection notifications");
     }
 
+    async fn begin_activation(&mut self, handles: &ironrdp_server::autodetect::AutoDetectHandles) {
+        // IronRDP reuses these handles on reactivation, when the client can
+        // echo a bitmap size from before the mode change.
+        let new_link = self
+            .autodetect_bandwidth_generation
+            .read()
+            .await
+            .as_ref()
+            .is_none_or(|held| !Arc::ptr_eq(held, &handles.bandwidth_generation));
+        let initial_size = self.initial_size.take();
+        if new_link {
+            self.link_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(size) = initial_size {
+                self.resize_tx
+                    .put(ResizeRequest::single(size.width, size.height));
+            }
+        }
+        self.set_autodetect_rtt_handle(Arc::clone(&handles.rtt))
+            .await;
+        self.set_autodetect_bandwidth_handle(Arc::clone(&handles.bandwidth))
+            .await;
+        self.set_autodetect_bandwidth_generation_handle(Arc::clone(&handles.bandwidth_generation))
+            .await;
+    }
+
     /// Wire the shared NetworkAutoDetect RTT handle (same one the EGFX
     /// FlowController reads) so the cursor prediction loop can feed
     /// measured latency into `CursorStrategy::update_latency`.
@@ -1799,6 +1845,17 @@ impl LamcoDisplayHandler {
     /// Tell the health monitor a served client has gone, so the degradations
     /// its own channel teardown produced do not outlive it.
     pub async fn report_client_disconnected(&self) {
+        // The nested seat outlives capture. Queue the reset behind the last
+        // input sample, before the idle timer can detach the session.
+        if self.config.capture.labwc_virtual_output
+            && self.config.input.enable_touch
+            && let Some(input) = self.input_handler.read().await.as_ref()
+        {
+            let _ = input
+                .input_sender()
+                .send(super::input_handler::InputEvent::ResetTouch)
+                .await;
+        }
         if let Some(ref reporter) = *self.health_reporter.read().await {
             reporter.report(crate::health::HealthEvent::ClientDisconnected);
         }
@@ -2397,6 +2454,16 @@ impl LamcoDisplayHandler {
             return Some(names);
         }
         let heads = out.heads();
+        #[cfg(feature = "portal-generic")]
+        if self.config.capture.labwc_virtual_output {
+            let name = crate::session::strategies::portal_generic::virtual_output::NAME;
+            heads.get(name).filter(|head| head.enabled)?;
+            return Some(
+                self.wayland_observers
+                    .stream_heads
+                    .get_or_init(|| vec![name.to_owned()]),
+            );
+        }
         let names: Option<Vec<String>> = self
             .stream_info()
             .iter()
@@ -3545,6 +3612,8 @@ impl LamcoDisplayHandler {
         #[cfg(feature = "wayland")]
         let mut awaiting_output_size: Option<(String, (u32, u32), std::time::Instant)> = None;
         #[cfg(feature = "wayland")]
+        let mut pending_configuration = None;
+        #[cfg(feature = "wayland")]
         let mut capture_follows_output_mode = true;
         #[cfg(feature = "wayland")]
         const CAPTURE_FOLLOW_WAIT: Duration = Duration::from_secs(3);
@@ -3880,7 +3949,19 @@ impl LamcoDisplayHandler {
                     }
                 }
 
-                let mut latest_resize: Option<ResizeRequest> = rx.take();
+                // The observer destroys the configuration on its final reply.
+                // Until then a second request could reuse a stale output serial.
+                #[cfg(feature = "wayland")]
+                pending_configuration.take_if(|config| !wayland_client::Proxy::is_alive(config));
+                #[cfg(feature = "wayland")]
+                let waiting = handler.config.capture.labwc_virtual_output
+                    && (!crate::login::gate().is_open()
+                        || !handler.is_attached()
+                        || handler.stream_heads().is_none()
+                        || pending_configuration.is_some());
+                #[cfg(not(feature = "wayland"))]
+                let waiting = false;
+                let mut latest_resize = if waiting { None } else { rx.take() };
 
                 // Mutter only reads the preferred scale when the stream's format
                 // is next negotiated, so applying one takes a recreate, at the
@@ -3890,12 +3971,24 @@ impl LamcoDisplayHandler {
                         .connection_generation
                         .load(std::sync::atomic::Ordering::SeqCst),
                 );
-                if let Some(percent) = handler.take_client_scale_request() {
-                    client_scale.want(percent);
+                // Apply scale and size in a single output configuration, even
+                // when the client changes only its scale. Never scale a real head.
+                let mut output_scale = None;
+                if !waiting && let Some(percent) = handler.take_client_scale_request() {
+                    if handler.config.capture.labwc_virtual_output
+                        && handler.config.display.allow_resize
+                    {
+                        if (100..=500).contains(&percent) {
+                            output_scale = Some(f64::from(percent) / 100.0);
+                            let size = *handler.size.read().await;
+                            latest_resize.get_or_insert_with(|| {
+                                ResizeRequest::single(size.width, size.height)
+                            });
+                        }
+                    } else {
+                        client_scale.want(percent);
+                    }
                 }
-                // Only a GNOME 50 virtual monitor can take a scale, and only its stream
-                // publishes one. On a real monitor the scale is the local user's. A new
-                // connection's stream may not have published yet, so the request waits.
                 if client_scale.is_wanted() {
                     let size = *handler.size.read().await;
                     match handler.compositor_scale() {
@@ -3923,6 +4016,28 @@ impl LamcoDisplayHandler {
                         }
                         _ => {}
                     }
+                }
+
+                // The last frame may still show the mode we're switching away from.
+                // Only a settled virtual output can make the whole resize redundant.
+                #[cfg(feature = "wayland")]
+                if let Some(req) = &latest_resize
+                    && handler.config.capture.labwc_virtual_output
+                    && !pending_resize
+                    && awaiting_output_size.is_none()
+                    && let [monitor] = req.monitors.as_slice()
+                    && let Some(name) = handler
+                        .stream_heads()
+                        .and_then(|heads| heads.get(monitor.stream_index))
+                    && let Some(out) = handler.wayland_observers.output.get()
+                    && out.matches_mode_and_scale(
+                        name,
+                        monitor.width.into(),
+                        monitor.height.into(),
+                        output_scale,
+                    )
+                {
+                    latest_resize = None;
                 }
 
                 if let Some(req) = latest_resize {
@@ -3982,7 +4097,9 @@ impl LamcoDisplayHandler {
                                         0,
                                     ))
                                 });
-                            if let Some(original) = original {
+                            if !self.config.capture.labwc_virtual_output
+                                && let Some(original) = original
+                            {
                                 self.wayland_observers
                                     .original_modes
                                     .lock()
@@ -3998,13 +4115,17 @@ impl LamcoDisplayHandler {
                                 ));
                                 continue;
                             }
-                            match out.request_custom_mode(
+                            match out.request_mode_and_scale(
                                 head,
                                 i32::from(monitor.width),
                                 i32::from(monitor.height),
-                                0,
+                                self.config.capture.labwc_virtual_output.then_some(0),
+                                output_scale,
                             ) {
-                                Ok(()) => {
+                                Ok(configuration) => {
+                                    if self.config.capture.labwc_virtual_output {
+                                        pending_configuration = configuration;
+                                    }
                                     info!(
                                         "Drove {} output '{}' (monitor {}) to {}x{}",
                                         out.backend_name(),
@@ -4475,9 +4596,19 @@ impl LamcoDisplayHandler {
                 if let Some(desktop) = frame {
                     held_desktop.insert(desktop.monitor_index, desktop);
                 }
+                // Wait for the negotiated size. A cached notice at the placeholder
+                // size won't fit the bitmap converter of a portrait client.
+                let active = handler
+                    .client_active
+                    .load(std::sync::atomic::Ordering::Acquire);
                 let size = *handler.size.read().await;
                 let (width, height) = (u32::from(size.width), u32::from(size.height));
-                let login_frame = crate::login::gate().frame(width, height, &mut login_frame_seen);
+                let login_frame = if active {
+                    crate::login::gate().frame(width, height, &mut login_frame_seen)
+                } else {
+                    login_frame_seen = 0;
+                    None
+                };
                 if login_frame.is_some() {
                     handler.show_login_pointer().await;
                 }
@@ -4539,7 +4670,6 @@ impl LamcoDisplayHandler {
                         && f.width > 0
                         && f.height > 0
                         && last_frame_dims.is_some_and(|dims| dims != frame_dims);
-                    last_frame_dims = Some(frame_dims);
                     #[cfg(feature = "wayland")]
                     if let Some((head, target, since)) = &awaiting_output_size {
                         if frame_dims == *target {
@@ -4606,8 +4736,14 @@ impl LamcoDisplayHandler {
                                 self.restore_output_modes();
                             }
                             awaiting_output_size = None;
+                        } else if handler.config.capture.labwc_virtual_output {
+                            // An older frame can arrive after the next mode was
+                            // requested. Advertising it would reactivate the client twice.
+                            cached_frame = None;
+                            continue;
                         }
                     }
+                    last_frame_dims = Some(frame_dims);
                     if local_mode_change {
                         info!(
                             "Output size changed on the host to {}x{}",
@@ -5354,7 +5490,12 @@ impl LamcoDisplayHandler {
             // native rate. A cache hit or a failed/unavailable probe
             // both set `orientation_attempted = true` so this costs at
             // most a few iterations per connection either way.
-            if self.config.display.frame_transform == "auto" && !orientation_attempted {
+            // The labwc headless output is upright. Probing would move the
+            // pointer under an ongoing gesture on every resize.
+            if self.config.display.frame_transform == "auto"
+                && !orientation_attempted
+                && !self.config.capture.labwc_virtual_output
+            {
                 let compositor_name = self.service_registry.compositor_name().to_string();
                 match &orientation_stage {
                     OrientationCalibrationStage::Idle => {
@@ -7730,6 +7871,19 @@ impl RdpServerDisplay for LamcoDisplayHandler {
     /// the size the client asked for (MS-RDPBCGR 2.2.1.3.2) and the login gate's notice is drawn
     /// at it. The desktop's own size follows with its first frame.
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
+        self.initial_size = None;
+        if self.config.capture.labwc_virtual_output && self.config.display.allow_resize {
+            let width = client_size.width & !1;
+            let height = client_size.height;
+            let allowed = &self.config.display.allowed_resolutions;
+            if (200..=8192).contains(&width)
+                && (200..=8192).contains(&height)
+                && u32::from(width) * u32::from(height) <= 3840 * 2400
+                && (allowed.is_empty() || allowed.contains(&format!("{width}x{height}")))
+            {
+                self.initial_size = Some(DesktopSize { width, height });
+            }
+        }
         if !self.is_attached() {
             if client_size.width >= 200 && client_size.height >= 200 {
                 *self.size.write().await = client_size;
@@ -7771,26 +7925,7 @@ impl RdpServerDisplay for LamcoDisplayHandler {
         &mut self,
         ctx: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        // The server creates fresh measurement handles for each connection and passes
-        // the same ones again after a reactivation, so adopt them on every call.
-        let new_link = self
-            .autodetect_bandwidth_generation
-            .read()
-            .await
-            .as_ref()
-            .is_none_or(|held| !Arc::ptr_eq(held, &ctx.autodetect.bandwidth_generation));
-        if new_link {
-            self.link_generation
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        self.set_autodetect_rtt_handle(Arc::clone(&ctx.autodetect.rtt))
-            .await;
-        self.set_autodetect_bandwidth_handle(Arc::clone(&ctx.autodetect.bandwidth))
-            .await;
-        self.set_autodetect_bandwidth_generation_handle(Arc::clone(
-            &ctx.autodetect.bandwidth_generation,
-        ))
-        .await;
+        self.begin_activation(&ctx.autodetect).await;
         *self.client_output_suppressed.write() = Some(Arc::clone(&ctx.display_suppressed));
         let offered_egfx = ctx.gfx_handle.is_some();
         if !offered_egfx {
@@ -7945,9 +8080,15 @@ impl RdpServerDisplay for LamcoDisplayHandler {
             return;
         }
 
-        // Before login a resize would change the host's outputs for a client
-        // nobody has authenticated.
-        if !crate::login::gate().is_open() {
+        // An admitted client can rotate while labwc is creating its output.
+        // The pipeline keeps the latest layout until the desktop is ready.
+        let gate = crate::login::gate();
+        let ready = if self.config.capture.labwc_virtual_output {
+            gate.is_admitted()
+        } else {
+            gate.is_open()
+        };
+        if !ready {
             debug!("Ignoring resize request before login");
             return;
         }
@@ -8028,10 +8169,14 @@ impl RdpServerDisplay for LamcoDisplayHandler {
                 }
             }
 
-            let unchanged = self.stream_info().get(stream_index).is_some_and(|stream| {
-                stream.size.0 == u32::from(new_w) && stream.size.1 == u32::from(new_h)
-            });
-            if unchanged {
+            // For a virtual output this may be the placeholder or a frame
+            // from before a pending rotation. Compare the output mode later.
+            if !self.config.capture.labwc_virtual_output
+                && self
+                    .stream_info()
+                    .get(stream_index)
+                    .is_some_and(|stream| stream.size == (u32::from(new_w), u32::from(new_h)))
+            {
                 debug!(
                     stream_index,
                     "Requested resolution matches current, skipping this monitor"
@@ -8106,6 +8251,7 @@ impl Clone for LamcoDisplayHandler {
             egfx_needs_init: Arc::clone(&self.egfx_needs_init), // Share EGFX init state
             input_handler: Arc::clone(&self.input_handler), // Share input handler ref
             clipboard_manager: Arc::clone(&self.clipboard_manager), // Share clipboard manager ref
+            initial_size: None,
             resize_tx: self.resize_tx.clone(),
             resize_rx: Arc::clone(&self.resize_rx),
             client_active: Arc::clone(&self.client_active),
@@ -8381,6 +8527,8 @@ fn transpose(data: &[u8], width: u32, height: u32, stride: u32, bpp: u32) -> (Ve
 
 #[cfg(test)]
 mod tests {
+    use ironrdp_server::autodetect::AutoDetectHandles;
+
     use super::*;
     use crate::video::{BitmapData, Rectangle};
 
@@ -8430,6 +8578,87 @@ mod tests {
             timeout + std::time::Duration::from_millis(1),
             timeout
         ));
+    }
+
+    fn virtual_display() -> LamcoDisplayHandler {
+        use crate::compositor::{CompositorCapabilities, CompositorType, PortalCapabilities};
+
+        let mut config = crate::config::Config::default();
+        config.capture.labwc_virtual_output = true;
+        config.display.allow_resize = true;
+        let labwc = CompositorType::Wlroots {
+            name: "labwc".into(),
+        };
+        let caps = CompositorCapabilities::new(labwc, PortalCapabilities::default(), vec![]);
+        LamcoDisplayHandler::new_detached(
+            1920,
+            1080,
+            None,
+            None,
+            None,
+            Arc::new(config),
+            Arc::new(ServiceRegistry::from_compositor(caps)),
+            Arc::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn rotation_back_to_the_initial_size_replaces_a_pending_layout() {
+        use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
+
+        let mut display = virtual_display();
+        display
+            .request_initial_size(DesktopSize {
+                width: 1280,
+                height: 720,
+            })
+            .await;
+        display
+            .begin_activation(&AutoDetectHandles::default())
+            .await;
+        let layout = |width, height| {
+            DisplayControlMonitorLayout::new_single_primary_monitor(width, height, None, None)
+                .expect("valid layout")
+        };
+        display.request_layout(layout(720, 1280));
+        let portrait = display.resize_tx.take().expect("portrait layout");
+        let target = &portrait.monitors[0];
+        assert_eq!((target.width, target.height), (720, 1280));
+
+        display.resize_tx.put(portrait);
+        display.request_layout(layout(1280, 720));
+        let landscape = display.resize_tx.take().expect("landscape layout");
+        let target = &landscape.monitors[0];
+        assert_eq!((target.width, target.height), (1280, 720));
+    }
+
+    #[tokio::test]
+    async fn only_a_new_connection_applies_the_initial_size() {
+        use std::sync::atomic::Ordering;
+
+        let mut display = virtual_display();
+        let link = AutoDetectHandles::default();
+        let previous = display.size().await;
+        let requested = DesktopSize {
+            width: 1280,
+            height: 720,
+        };
+        display.request_initial_size(requested).await;
+        display.begin_activation(&link).await;
+        display.client_active.store(true, Ordering::SeqCst);
+        display.attached.store(true, Ordering::Release);
+        display.request_initial_size(previous).await;
+        display.begin_activation(&link).await;
+        let pending = display.resize_tx.take().expect("initial size");
+        assert_eq!(pending.monitors[0].width, requested.width);
+
+        // A short-lived connection can end without a disconnect notification.
+        display.request_initial_size(previous).await;
+        display
+            .begin_activation(&AutoDetectHandles::default())
+            .await;
+        let pending = display.resize_tx.take().expect("new connection");
+        assert_eq!(pending.monitors[0].width, previous.width);
     }
 
     /// Bug 68: a burst of requests the pipeline can't take in time must leave
