@@ -207,9 +207,11 @@ impl ActivityLevel {
 pub struct AdaptiveFpsController {
     config: AdaptiveFpsConfig,
     current_fps: u32,
+    input_until: Option<Instant>,
     activity_level: ActivityLevel,
     damage_history: VecDeque<DamageRatio>,
     last_frame_time: Instant,
+    frame_budget: f64,
     /// For ramp smoothing between activity levels
     frames_at_level: usize,
     stats: AdaptiveFpsStats,
@@ -238,9 +240,11 @@ impl AdaptiveFpsController {
 
         Self {
             current_fps,
+            input_until: None,
             activity_level: ActivityLevel::High, // Start assuming activity
             damage_history: VecDeque::with_capacity(config.history_size),
             last_frame_time: Instant::now(),
+            frame_budget: 1.0,
             frames_at_level: 0,
             stats: AdaptiveFpsStats::default(),
             health_ceiling: None,
@@ -324,31 +328,49 @@ impl AdaptiveFpsController {
     }
 
     pub fn should_capture_frame(&mut self) -> bool {
-        if !self.config.enabled {
-            // When disabled, always capture at max FPS timing
-            let frame_interval = Duration::from_secs_f32(1.0 / self.config.max_fps as f32);
-            let elapsed = self.last_frame_time.elapsed();
-            if elapsed >= frame_interval {
-                self.last_frame_time = Instant::now();
-                return true;
-            }
+        self.take_frame(Instant::now())
+    }
+
+    fn take_frame(&mut self, now: Instant) -> bool {
+        // A refresh rarely lands exactly on the deadline. Carry the fraction
+        // into the next interval, but never bank a burst longer than two frames.
+        let elapsed = now.duration_since(self.last_frame_time);
+        // A wake can expire between samples. Keep the credit earned before
+        // the deadline, even if the response arrives just after it.
+        let boosted = self.input_until.map_or(Duration::ZERO, |until| {
+            until
+                .min(now)
+                .saturating_duration_since(self.last_frame_time)
+        });
+        self.last_frame_time = now;
+        let earned = boosted.as_secs_f64() * f64::from(self.limit_for_health(self.config.max_fps))
+            + elapsed.saturating_sub(boosted).as_secs_f64() * f64::from(self.current_fps);
+        self.frame_budget = (self.frame_budget + earned).min(2.0);
+        if self.frame_budget < 1.0 {
+            self.stats.frames_skipped += 1;
             return false;
         }
+        self.frame_budget -= 1.0;
+        true
+    }
 
-        let frame_interval = Duration::from_secs_f32(1.0 / self.current_fps as f32);
-        let elapsed = self.last_frame_time.elapsed();
-
-        if elapsed >= frame_interval {
-            self.last_frame_time = Instant::now();
-            true
-        } else {
-            self.stats.frames_skipped += 1;
-            false
-        }
+    /// Sample at the stream rate for one idle interval. A frame already in
+    /// flight can precede the response, and the response can be too small
+    /// to change the damage average (a caret, for example).
+    pub(crate) fn note_input(&mut self, now: Instant) {
+        self.input_until = Some(now + Duration::from_secs(1) / self.config.min_fps.max(1));
     }
 
     pub fn current_fps(&self) -> u32 {
-        self.current_fps
+        self.fps_at(Instant::now())
+    }
+
+    fn fps_at(&self, now: Instant) -> u32 {
+        if self.input_until.is_some_and(|until| now < until) {
+            self.limit_for_health(self.config.max_fps)
+        } else {
+            self.current_fps
+        }
     }
 
     pub fn activity_level(&self) -> ActivityLevel {
@@ -424,6 +446,10 @@ impl AdaptiveFpsController {
             fps.clamp(self.config.min_fps, self.config.max_fps)
         };
 
+        self.limit_for_health(fps)
+    }
+
+    fn limit_for_health(&self, fps: u32) -> u32 {
         // A health-driven ceiling overrides what damage-ratio activity alone
         // would otherwise pick -- the platform underneath is struggling, so
         // pushing more encode work at it regardless of on-screen activity
@@ -462,6 +488,27 @@ impl std::cmp::Ord for ActivityLevel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_60_hz_source_can_deliver_45_fps_in_both_modes() {
+        for enabled in [false, true] {
+            let mut controller = AdaptiveFpsController::new(AdaptiveFpsConfig {
+                enabled,
+                max_fps: 45,
+                ..Default::default()
+            });
+            let start = controller.last_frame_time;
+            let sent = (0..60)
+                .filter(|i| controller.take_frame(start + Duration::from_nanos(i * 16_666_667)))
+                .count();
+            assert_eq!(sent, 45);
+
+            let later = start + Duration::from_secs(10);
+            assert!(controller.take_frame(later));
+            assert!(controller.take_frame(later));
+            assert!(!controller.take_frame(later));
+        }
+    }
 
     #[test]
     fn test_default_config() {
@@ -534,6 +581,44 @@ mod tests {
         controller.set_health_ceiling(None);
         controller.update(0.5);
         assert_eq!(controller.current_fps(), 30);
+    }
+
+    #[test]
+    fn a_frame_due_at_the_end_of_a_wake_is_still_admitted() {
+        let mut controller = AdaptiveFpsController::new(AdaptiveFpsConfig {
+            max_fps: 40,
+            ..Default::default()
+        });
+        for _ in 0..30 {
+            controller.update(0.0);
+        }
+        let start = controller.last_frame_time;
+        controller.note_input(start);
+        for i in 0..=8 {
+            assert!(controller.take_frame(start + Duration::from_millis(i * 25)));
+        }
+        assert!(!controller.take_frame(start + Duration::from_millis(225)));
+        assert!(controller.take_frame(start + Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn input_survives_a_stale_frame_without_changing_the_idle_rate() {
+        let mut controller = AdaptiveFpsController::new(AdaptiveFpsConfig::default());
+        for _ in 0..30 {
+            controller.update(0.0);
+        }
+        let now = Instant::now();
+        assert_eq!(controller.fps_at(now), 5);
+        controller.note_input(now);
+        controller.update(0.0);
+        assert_eq!(controller.fps_at(now + Duration::from_millis(40)), 30);
+        controller.update(0.001);
+        assert_eq!(controller.fps_at(now + Duration::from_millis(200)), 5);
+
+        let next = now + Duration::from_secs(1);
+        controller.set_health_ceiling(Some(10));
+        controller.note_input(next);
+        assert_eq!(controller.fps_at(next), 10);
     }
 
     #[test]
