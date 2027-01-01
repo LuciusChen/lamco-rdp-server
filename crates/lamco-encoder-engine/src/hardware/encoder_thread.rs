@@ -28,7 +28,7 @@ enum Request {
         height: u32,
         timestamp_ms: u64,
     },
-    /// Pre-formed NV12 with an explicit IDR decision (AVC444 subframe path).
+    /// Pre-formed NV12 with an explicit IDR decision.
     Nv12 {
         data: Vec<u8>,
         width: u32,
@@ -70,9 +70,7 @@ type Reply = (Response, Option<Vec<u8>>);
 pub struct HardwareEncoderThread {
     request_tx: mpsc::Sender<Request>,
     response_rx: mpsc::Receiver<Reply>,
-    /// The pixel buffer the thread handed back with its last reply. A frame has to be
-    /// copied to cross to the encoder thread; copying it into this buffer, and not into a
-    /// new one per frame, keeps a frame-sized allocation out of every encode.
+    /// Reuse the last request buffer for conversion or copying into the worker.
     spare: std::cell::RefCell<Vec<u8>>,
     /// What the backend on the thread reported at construction.
     info: BackendInfo,
@@ -332,7 +330,7 @@ impl HardwareEncoderThread {
         self.recv()
     }
 
-    /// Encode a pre-formed NV12 frame with an explicit IDR decision (AVC444).
+    /// Encode a pre-formed NV12 frame with an explicit IDR decision.
     pub fn encode_nv12(
         &self,
         data: Vec<u8>,
@@ -389,6 +387,24 @@ impl HardwareEncoderThread {
         self.spare.take()
     }
 
+    fn encode_borrowed_bgra(
+        &self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        timestamp_ms: u64,
+    ) -> Response {
+        // Convert into the returned buffer instead of copying a whole BGRA picture.
+        // Other backends can give NV12 requests AVC444-specific semantics.
+        #[cfg(feature = "vaapi")]
+        if self.info.name == "vaapi" && self.info.aligned == Some((width, height)) {
+            super::vaapi::convert_bgra(data, width, height, &mut self.spare.borrow_mut())
+                .map_err(|e| e.to_string())?;
+            return self.encode_nv12(self.take_spare(), width, height, timestamp_ms, false);
+        }
+        self.encode_bgra(self.copy_for_thread(data), width, height, timestamp_ms)
+    }
+
     /// `data` copied into the buffer the thread last handed back.
     fn copy_for_thread(&self, data: &[u8]) -> Vec<u8> {
         let mut buffer = self.take_spare();
@@ -416,11 +432,14 @@ impl Backend for HardwareEncoderThread {
                 width,
                 height,
             } => {
+                // Keep a requested IDR pending on the worker until an encode succeeds.
                 if params.force_keyframe {
                     self.force_keyframe();
                 }
-                let frame = self.copy_for_thread(data);
-                (self.encode_bgra(frame, width, height, timestamp_ms), false)
+                (
+                    self.encode_borrowed_bgra(data, width, height, timestamp_ms),
+                    false,
+                )
             }
             Input::Nv12 {
                 data,

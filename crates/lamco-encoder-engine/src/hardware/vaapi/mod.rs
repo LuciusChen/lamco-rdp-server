@@ -225,13 +225,35 @@ pub struct VaapiEncoder {
     nv12_format: VAImageFormat,
     derive_input: bool,
 
-    /// Color space configuration for conversion and VUI
-    color_space: ColorSpaceConfig,
     /// The NV12 form of the frame being encoded, kept between frames (see `bgra_to_nv12_into`).
     nv12_scratch: Vec<u8>,
 
     /// H.264 slices carry a packed slice header ([`h264_packed_headers`]).
     pack_slice_header: bool,
+}
+
+// MS-RDPEGFX 3.3.8.3.1 requires full-range BT.709 at every resolution.
+// Both BGRA conversion paths and the packed SPS use this matrix.
+const COLOR_SPACE: ColorSpaceConfig = ColorSpaceConfig::BT709_FULL;
+
+pub(super) fn convert_bgra(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    nv12: &mut Vec<u8>,
+) -> HardwareEncoderResult<()> {
+    let (w, h) = (width as usize, height as usize);
+    if w.checked_mul(h)
+        .is_none_or(|pixels| pixels > data.len() / 4)
+    {
+        return Err(HardwareEncoderError::InvalidDimensions {
+            width,
+            height,
+            reason: "BGRA buffer too small".into(),
+        });
+    }
+    bgra_to_nv12_into(data, w, h, &COLOR_SPACE, nv12);
+    Ok(())
 }
 
 /// VAImage can pad rows and leave a gap between the luma and chroma planes.
@@ -599,15 +621,6 @@ impl VaapiEncoder {
 
         let stats = HardwareEncoderStats::new("vaapi", bitrate_kbps);
 
-        // MS-RDPEGFX 3.3.8.3.1 mandates full-range BT.709 for AVC420/AVC444
-        // color conversion unconditionally (no resolution carve-out) — see
-        // ColorSpaceConfig::from_config's "auto" arm, which the software
-        // AVC420/AVC444 encoders already default to. The previous
-        // OpenH264-compatible (BT.601 limited) choice here was inconsistent
-        // with that and, since real RDP clients commonly don't honor the VUI
-        // range flag for AVC420, rendered visibly washed out/low-contrast.
-        let color_space = ColorSpaceConfig::BT709_FULL;
-
         info!(
             "VA-API encoder initialized: {}x{}, {}kbps {}, key frames on request, \
              color_space={}, {} coded buffers of {} bytes",
@@ -619,7 +632,7 @@ impl VaapiEncoder {
                 Some(_) => "constant bitrate",
                 None => "in the driver's default rate control",
             },
-            color_space.description(),
+            COLOR_SPACE.description(),
             coded_buffers.len(),
             coded_buffer_size
         );
@@ -653,7 +666,6 @@ impl VaapiEncoder {
             qp_floor: None,
             nv12_format,
             derive_input: true,
-            color_space,
             nv12_scratch: Vec::new(),
             pack_slice_header,
         })
@@ -1013,7 +1025,7 @@ impl VaapiEncoder {
             self.width,
             self.height,
             self.frame_rate,
-            &self.color_space,
+            &COLOR_SPACE,
         );
         let pps_nal = h264_headers::build_pps_nal(self.profile_idc, self.pic_init_qp());
 
@@ -1204,28 +1216,9 @@ impl HardwareEncoder for VaapiEncoder {
             });
         }
 
-        let expected_size = (width * height * 4) as usize;
-        if bgra_data.len() < expected_size {
-            return Err(HardwareEncoderError::InvalidDimensions {
-                width,
-                height,
-                reason: format!(
-                    "buffer too small: {} < {} bytes",
-                    bgra_data.len(),
-                    expected_size
-                ),
-            });
-        }
-
         let is_idr = self.is_idr_frame();
-        let mut nv12_data = std::mem::take(&mut self.nv12_scratch);
-        bgra_to_nv12_into(
-            bgra_data,
-            width as usize,
-            height as usize,
-            &self.color_space,
-            &mut nv12_data,
-        );
+        convert_bgra(bgra_data, width, height, &mut self.nv12_scratch)?;
+        let nv12_data = std::mem::take(&mut self.nv12_scratch);
         let encoded = self.encode_nv12_core(&nv12_data, width, height, timestamp_ms, is_idr);
         self.nv12_scratch = nv12_data;
         let frame = encoded?;
@@ -1598,6 +1591,16 @@ impl VaapiEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversion_reuses_the_received_buffer_and_rejects_short_input() {
+        let mut buffer = vec![255; 16];
+        let original = buffer.as_ptr();
+        assert!(convert_bgra(&[0; 15], 2, 2, &mut buffer).is_err());
+        convert_bgra(&[0; 16], 2, 2, &mut buffer).unwrap();
+        assert_eq!(buffer.as_ptr(), original);
+        assert_eq!(buffer, [0, 0, 0, 0, 128, 128]);
+    }
 
     #[test]
     fn nv12_upload_respects_both_pitches_and_offsets() {
