@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Holding Win, Ctrl, Alt or Shift until the client repeats it no longer leaves
+  the modifier stuck on the wlr virtual keyboard after release. Disconnecting
+  also releases held letters and modifiers before the next client types.
 - VA-API uses the stream frame rate for H.264 level selection, timing and rate control.
 - VA-API uploads respect the driver’s row strides and plane offsets, fixing distorted pictures on padded surfaces.
 - Direct Wayland capture skips queued pictures when the encoder falls behind and passes the

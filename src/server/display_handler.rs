@@ -1778,6 +1778,12 @@ impl LamcoDisplayHandler {
             .is_none_or(|held| !Arc::ptr_eq(held, &handles.bandwidth_generation));
         let initial_size = self.initial_size.take();
         if new_link {
+            // A sub-second reset can look like a handshake probe. If the
+            // previous display is still marked active, its input never got
+            // the disconnect notification. A resize reuses the same link.
+            if self.client_active.load(std::sync::atomic::Ordering::SeqCst) {
+                self.disconnect_input().await;
+            }
             self.link_generation
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(size) = initial_size {
@@ -1822,20 +1828,20 @@ impl LamcoDisplayHandler {
         *self.health_reporter.write().await = Some(reporter);
     }
 
+    async fn disconnect_input(&self) {
+        // Only a real disconnect ends a key sequence. A display resize
+        // can also run the reconnect hook while a modifier is still held.
+        if let Some(input) = self.input_handler.read().await.as_ref() {
+            let reset_touch =
+                self.config.capture.labwc_virtual_output && self.config.input.enable_touch;
+            input.notify_disconnect(reset_touch).await;
+        }
+    }
+
     /// Tell the health monitor a served client has gone, so the degradations
     /// its own channel teardown produced do not outlive it.
     pub async fn report_client_disconnected(&self) {
-        // The nested seat outlives capture. Queue the reset behind the last
-        // input sample, before the idle timer can detach the session.
-        if self.config.capture.labwc_virtual_output
-            && self.config.input.enable_touch
-            && let Some(input) = self.input_handler.read().await.as_ref()
-        {
-            let _ = input
-                .input_sender()
-                .send(super::input_handler::InputEvent::ResetTouch)
-                .await;
-        }
+        self.disconnect_input().await;
         if let Some(ref reporter) = *self.health_reporter.read().await {
             reporter.report(crate::health::HealthEvent::ClientDisconnected);
         }
