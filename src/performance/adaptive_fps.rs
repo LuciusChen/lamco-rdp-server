@@ -332,6 +332,10 @@ impl AdaptiveFpsController {
     }
 
     fn take_frame(&mut self, now: Instant) -> bool {
+        self.take_frame_or_retry(now, false)
+    }
+
+    pub(crate) fn take_frame_or_retry(&mut self, now: Instant, retry: bool) -> bool {
         // A refresh rarely lands exactly on the deadline. Carry the fraction
         // into the next interval, but never bank a burst longer than two frames.
         let elapsed = now.duration_since(self.last_frame_time);
@@ -346,11 +350,13 @@ impl AdaptiveFpsController {
         let earned = boosted.as_secs_f64() * f64::from(self.limit_for_health(self.config.max_fps))
             + elapsed.saturating_sub(boosted).as_secs_f64() * f64::from(self.current_fps);
         self.frame_budget = (self.frame_budget + earned).min(2.0);
-        if self.frame_budget < 1.0 {
+        if self.frame_budget < 1.0 && !retry {
             self.stats.frames_skipped += 1;
             return false;
         }
-        self.frame_budget -= 1.0;
+        // An unsent frame already paid for its slot. Pace the next frame
+        // from the retry, without banking an extra frame after a long wait.
+        self.frame_budget = (self.frame_budget - 1.0).max(0.0);
         true
     }
 
@@ -508,6 +514,26 @@ mod tests {
             assert!(controller.take_frame(later));
             assert!(!controller.take_frame(later));
         }
+    }
+
+    #[test]
+    fn a_released_slot_can_be_reused_without_bunching_the_next_frame() {
+        let mut fps = AdaptiveFpsController::new(AdaptiveFpsConfig {
+            max_fps: 40,
+            ..Default::default()
+        });
+        let start = fps.last_frame_time;
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(fps.take_frame(at(0)));
+        assert!(!fps.take_frame(at(5)));
+        assert!(fps.take_frame_or_retry(at(6), true));
+        assert!(!fps.take_frame(at(25)));
+        assert!(fps.take_frame(at(31)));
+
+        // An ACK that never arrives must not block the normal timeout check.
+        assert!(fps.take_frame_or_retry(at(56), false));
+        assert!(fps.take_frame_or_retry(at(81), true));
+        assert!(!fps.take_frame(at(81)));
     }
 
     #[test]

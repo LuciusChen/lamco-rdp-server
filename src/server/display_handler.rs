@@ -3533,6 +3533,7 @@ impl LamcoDisplayHandler {
         // gone still nothing else would ever carry it; it sits in cached_frame
         // and is re-offered at the next open pacing slot.
         let mut paced_frame_pending = false;
+        let mut waiting_for_ack = false;
         // Damage of a frame held back after detection. Pixel-diff moves its
         // reference to every frame it examines, so when that frame is then
         // held back (governor, backpressure, encoder skip) its re-offer
@@ -4602,6 +4603,12 @@ impl LamcoDisplayHandler {
                 })
             };
 
+            // A full ACK window can reopen between two pacing slots. Use
+            // the slot we couldn't send in for the newest available frame.
+            let frame_due = |fps: &mut AdaptiveFpsController, sender: Option<&EgfxFrameSender>| {
+                let retry = waiting_for_ack && sender.is_some_and(|s| !s.is_backpressured());
+                fps.take_frame_or_retry(Instant::now(), retry)
+            };
             let mut frame = match frame {
                 Some(f) => {
                     // Input opens capture even when it was already running. Notice
@@ -5368,10 +5375,11 @@ impl LamcoDisplayHandler {
                         && client_waiting
                         && paced_frame_pending
                         && !needs_init
+                        && !output_suppression.holds_frames()
                         // Asked here rather than below: the gate spends its slot
                         // when it says yes, and cloning a frame only to have it
                         // paced out again would copy megabytes every millisecond.
-                        && adaptive_fps.should_capture_frame()
+                        && frame_due(&mut adaptive_fps, egfx_sender.as_ref())
                     {
                         trace!("Re-offering held-back frame {}", cached.frame_id);
                         reoffered_paced = true;
@@ -5429,8 +5437,9 @@ impl LamcoDisplayHandler {
                 last_iter_start = std::time::Instant::now();
                 continue;
             }
-            let should_process =
-                replayed_init || reoffered_paced || adaptive_fps.should_capture_frame();
+            let should_process = replayed_init
+                || reoffered_paced
+                || frame_due(&mut adaptive_fps, egfx_sender.as_ref());
 
             if !should_process {
                 paced_frame_pending = true;
@@ -5446,6 +5455,7 @@ impl LamcoDisplayHandler {
                 continue;
             }
             paced_frame_pending = false;
+            waiting_for_ack = false;
 
             // === ORIENTATION SELF-CALIBRATION ===
             // See orientation_calibration.rs. Only engages for
@@ -6951,7 +6961,8 @@ impl LamcoDisplayHandler {
                     // the next periodic IDR happens to land — see
                     // `EgfxFrameSender::is_backpressured`'s doc comment.
                     if sender.is_backpressured() {
-                        carried_damage = damage_regions.clone();
+                        waiting_for_ack = true;
+                        carried_damage = damage_regions;
                         paced_frame_pending = true;
                         frames_dropped += 1;
                         frame_drops.record(FrameDropReason::Backpressure);
