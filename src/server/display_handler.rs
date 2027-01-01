@@ -6983,6 +6983,7 @@ impl LamcoDisplayHandler {
                             .as_ref()
                             .and_then(|s| s.flow_controller.lock().ok())
                             .is_some_and(|fc| fc.should_throttle() || fc.unacked_count() >= 2);
+                        engine.set_refresh_fps(adaptive_fps.current_fps());
                         let plan = engine.plan(
                             frame_data,
                             aligned_width as usize * 4,

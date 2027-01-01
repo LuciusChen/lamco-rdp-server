@@ -207,6 +207,7 @@ pub struct MulticodecEngine {
     clearcodec: ClearCodecEncoder,
     /// Measures what a tile would cost; its output never reaches the wire.
     probe: ClearCodecEncoder,
+    refresh_batch_bytes: f64,
     refresh_tokens: f64,
     refreshed_at: Option<Instant>,
     stats: MulticodecStats,
@@ -229,6 +230,7 @@ impl MulticodecEngine {
             tiles: vec![TileState::new(); columns * rows],
             clearcodec: ClearCodecEncoder::new(),
             probe: ClearCodecEncoder::new(),
+            refresh_batch_bytes: f64::INFINITY,
             refresh_tokens: 0.0,
             refreshed_at: None,
             stats: MulticodecStats::default(),
@@ -248,6 +250,14 @@ impl MulticodecEngine {
 
     pub fn stats(&self) -> &MulticodecStats {
         &self.stats
+    }
+
+    /// Keep a burst of background tiles from delaying the next input response.
+    /// At low frame rates allow at least one interval's worth of credit so a
+    /// static desktop can still use the configured refresh rate.
+    pub fn set_refresh_fps(&mut self, fps: u32) {
+        let per_frame = self.refresh_bytes_per_second() / f64::from(fps.max(1));
+        self.refresh_batch_bytes = per_frame.max(64.0 * 1024.0);
     }
 
     /// Whether a settled H.264 tile is waiting for its lossless refresh, so
@@ -346,6 +356,9 @@ impl MulticodecEngine {
         // Settled H.264 tiles go lossless within the refresh budget.
         if !client_backlogged {
             self.refill_refresh_tokens(now);
+            // Keep unused credit for the next batch. Charge the last tile in
+            // full even when it crosses the limit.
+            let reserve = (self.refresh_tokens - self.refresh_batch_bytes).max(0.0);
             let settle = self.settle_time(rtt);
             let mut settled: Vec<usize> = (0..self.tiles.len())
                 .filter(|&i| {
@@ -367,7 +380,7 @@ impl MulticodecEngine {
                     costly.push(index);
                     continue;
                 }
-                if self.refresh_tokens <= 0.0 {
+                if self.refresh_tokens <= reserve {
                     cheap_left = true;
                     break;
                 }
@@ -382,7 +395,7 @@ impl MulticodecEngine {
             }
             if !cheap_left {
                 for index in costly {
-                    if self.refresh_tokens <= 0.0 {
+                    if self.refresh_tokens <= reserve {
                         break;
                     }
                     let rect = self.tile_rect(index);
@@ -469,14 +482,17 @@ impl MulticodecEngine {
         usize::from(rect.y) / TILE * self.columns + usize::from(rect.x) / TILE
     }
 
+    fn refresh_bytes_per_second(&self) -> f64 {
+        f64::from(self.config.refresh_kbps) * 1000.0 / 8.0
+    }
+
     fn refill_refresh_tokens(&mut self, now: Instant) {
-        let rate = f64::from(self.config.refresh_kbps) * 1000.0 / 8.0;
+        let rate = self.refresh_bytes_per_second();
         let elapsed = self
             .refreshed_at
             .map_or(0.0, |at| now.duration_since(at).as_secs_f64());
         self.refreshed_at = Some(now);
-        // At most one second of budget banked, so a long idle spell does not
-        // release a burst.
+        // Bank up to a second of credit across refresh batches.
         self.refresh_tokens = (self.refresh_tokens + rate * elapsed).min(rate);
     }
 
@@ -767,6 +783,44 @@ mod tests {
         t += Duration::from_secs(1);
         let plan = e.plan(&f, W * 4, t, Duration::ZERO, false);
         assert_eq!(plan.lossless[0].rect, e.tile_rect(2));
+    }
+
+    #[test]
+    fn refreshes_keep_unused_credit_for_the_next_batch() {
+        let mut e = engine();
+        e.set_refresh_fps(45);
+        let mut f = frame(0);
+        for pair in f.chunks_exact_mut(8) {
+            pair[0] = 255; // Make the full refresh larger than one batch.
+        }
+        let mut t = Instant::now();
+        let first = e.plan(&f, W * 4, t, Duration::ZERO, false);
+        e.committed(&first, true, t);
+
+        t += Duration::from_secs(2);
+        let batch = e.plan(&f, W * 4, t, Duration::ZERO, false);
+        let bytes = batch.lossless_bytes();
+        assert!(bytes >= 64 * 1024);
+        assert!(bytes - batch.lossless.last().unwrap().clearcodec.len() < 64 * 1024);
+        e.committed(&batch, false, t);
+        assert!(e.refresh_due(t, Duration::ZERO));
+
+        // No time for a refill. A new update goes first, followed by more
+        // of the settled tiles using the remaining credit.
+        paint(&mut f, 0, 0, 64, 64, 10);
+        let change = e.plan(&f, W * 4, t, Duration::ZERO, false);
+        assert!(!change.lossless[0].refresh);
+        assert!(change.lossless[1].refresh);
+    }
+
+    #[test]
+    fn the_batch_limit_keeps_up_with_the_idle_refresh_rate() {
+        let mut e = engine();
+        e.set_refresh_fps(1);
+        assert_eq!(e.refresh_batch_bytes, 250_000.0);
+        e.config.refresh_kbps = 10_000;
+        e.set_refresh_fps(5);
+        assert_eq!(e.refresh_batch_bytes, 250_000.0);
     }
 
     #[test]
