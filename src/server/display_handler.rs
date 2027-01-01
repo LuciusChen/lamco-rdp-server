@@ -6534,15 +6534,10 @@ impl LamcoDisplayHandler {
                             .collect();
                         if let Some(ref mut detector) = damage_detector_opt {
                             if should_log_telemetry && calibrate_compositor_hints {
-                                // Calibration probe: run the real pixel-diff detector
-                                // instead of the cheap reference-only update, so we can
-                                // measure how far this compositor's damage hints diverge
-                                // from an actual pixel diff. detect() updates the
-                                // reference frame as a side effect, same as
-                                // update_reference() would have -- this is not extra
-                                // drift, just a ~2-3ms probe once every ~2s.
+                                // The probe also updates the pixel reference, just
+                                // like the compositor-hint path below.
                                 let probe_regions =
-                                    detector.detect(&pixel_data, frame.width, frame.height);
+                                    detector.detect_shared(&pixel_data, frame.width, frame.height);
                                 let pixel_diff_ratio = pipeline_decisions::compute_damage_ratio(
                                     &probe_regions,
                                     frame.width,
@@ -6596,7 +6591,7 @@ impl LamcoDisplayHandler {
                             } else {
                                 // Keep DamageDetector reference frame synchronized for
                                 // seamless fallback, without the cost of a full diff.
-                                detector.update_reference(&pixel_data);
+                                detector.update_shared_reference(&pixel_data);
                             }
                         }
                         hint_regions
@@ -6610,7 +6605,7 @@ impl LamcoDisplayHandler {
                         } else {
                             "pixel-diff"
                         };
-                        detector.detect(&pixel_data, frame.width, frame.height)
+                        detector.detect_shared(&pixel_data, frame.width, frame.height)
                     } else {
                         // Damage tracking disabled - use full frame
                         damage_source = "disabled";
