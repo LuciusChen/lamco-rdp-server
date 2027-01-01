@@ -85,7 +85,7 @@ impl VirtualOutput {
             handle.create_global::<Parent, wl_seat::WlSeat, _>(7, ());
         }
         let (server, client) = UnixStream::pair()?;
-        handle.insert_client(server, Arc::new(()))?;
+        let labwc = handle.insert_client(server, Arc::new(()))?;
         let mut child = Command::new("labwc")
             .arg("-C")
             .arg(config)
@@ -101,7 +101,7 @@ impl VirtualOutput {
         let (input, rx) = mpsc::channel(64);
         tokio::spawn(async move {
             tokio::select! {
-                result = Parent::run(&mut display, rx) => {
+                result = Parent::run(&mut display, labwc, rx) => {
                     if let Err(e) = result {
                         tracing::error!("Nested Wayland display stopped: {e}");
                     }
@@ -160,7 +160,11 @@ struct Parent {
 }
 
 impl Parent {
-    async fn run(display: &mut Display<Self>, mut input: mpsc::Receiver<Touch>) -> Result<()> {
+    async fn run(
+        display: &mut Display<Self>,
+        labwc: Client,
+        mut input: mpsc::Receiver<Touch>,
+    ) -> Result<()> {
         let owned = display.as_fd().try_clone_to_owned()?;
         // SAFETY: AsyncFd owns this duplicate for the entire registration.
         #[expect(
@@ -173,6 +177,7 @@ impl Parent {
         let start = Instant::now();
         let mut refresh = tokio::time::interval(Duration::from_nanos(1_000_000_000 / 60));
         refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut blocked = false;
         loop {
             let now = || start.elapsed().as_millis() as u32;
             tokio::select! {
@@ -184,13 +189,19 @@ impl Parent {
                     let Some(event) = event else { break };
                     state.input(event, now());
                 }
-                _ = refresh.tick(), if !state.callbacks.is_empty() => {
+                _ = refresh.tick(), if blocked || !state.callbacks.is_empty() => {
                     for callback in state.callbacks.drain(..) {
                         callback.done(now());
                     }
                 }
             }
-            display.flush_clients()?;
+            // flush_clients hides per-client errors. If labwc is waiting for
+            // frame.done, it may send nothing else to wake us for a retry.
+            blocked = match display.backend().flush(Some(labwc.id())) {
+                Ok(()) => false,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => true,
+                Err(e) => return Err(e.into()),
+            };
         }
         Ok(())
     }
@@ -382,6 +393,50 @@ mod tests {
         assert!(seat.active.is_empty());
         seat.input(Touch::Contact(128, 100., 200.), 5);
         assert_eq!(seat.active.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_blocked_frame_callback_is_flushed_without_more_requests() -> anyhow::Result<()> {
+        use std::{io::ErrorKind, time::Duration};
+        use tokio::{io::AsyncReadExt, sync::mpsc};
+        use wayland_server::protocol::wl_callback::WlCallback;
+
+        let mut display = Display::<Parent>::new()?;
+        let mut handle = display.handle();
+        let (server, peer) = UnixStream::pair()?;
+        server.set_nonblocking(true)?;
+        let labwc = handle.insert_client(server, Arc::new(()))?;
+
+        // Leave the last callback in the Wayland buffer behind a full socket.
+        let mut count = 0u32;
+        loop {
+            count += 1;
+            anyhow::ensure!(count <= 65_536, "socket never reported backpressure");
+            let callback: WlCallback = labwc.create_resource::<_, _, Parent>(&handle, 1, ())?;
+            callback.done(count);
+            match display.backend().flush(Some(labwc.id())) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        peer.set_nonblocking(true)?;
+        let mut reader = tokio::net::UnixStream::from_std(peer)?;
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(Touch::Frame)?;
+        // Poll the display once before the peer starts draining. Each done
+        // event has an eight-byte header and a four-byte timestamp.
+        let mut data = vec![0; count as usize * 12];
+        tokio::select! {
+            biased;
+            result = Parent::run(&mut display, labwc, rx) => anyhow::bail!("display stopped: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(1), reader.read_exact(&mut data)) => {
+                result??;
+                assert!(data.ends_with(&count.to_ne_bytes()));
+            }
+        }
         Ok(())
     }
 }
