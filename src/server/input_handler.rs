@@ -354,20 +354,21 @@ pub enum InputEvent {
     /// Keyboard event from RDP client
     Keyboard(IronKeyboardEvent),
     ResetUnicode,
-    ReleaseModifiers,
     /// Mouse event from RDP client
     Mouse(IronMouseEvent),
     /// MS-RDPEI touch frame from RDP client. Never coalesced or dropped:
     /// unlike a mouse Move, a touch frame can carry a DOWN or UP transition
     /// whose loss would desync the per-contact state machine.
     Touch(TouchEventPdu),
-    ResetTouch,
+    /// Close the current batch before taking input from the next client.
+    Disconnect {
+        reset_touch: bool,
+    },
 }
 
 enum KeyInput {
     Key(IronKeyboardEvent),
     Tap(char),
-    ReleaseModifiers,
 }
 
 // The portal-generic virtual keyboard survives the RDP connection. Track
@@ -561,6 +562,7 @@ impl LamcoInputHandler {
             let mut keyboard_batch = Vec::with_capacity(16);
             let mut high_surrogate = None;
             let mut held = HeldModifiers::default();
+            let mut disconnecting = false;
             let mut mouse_batch = Vec::with_capacity(16);
             let mut touch_batch = Vec::with_capacity(16);
             let mut scroll = ScrollRemainder::default();
@@ -604,6 +606,13 @@ impl LamcoInputHandler {
             };
 
             loop {
+                // A disconnect drains the current batch immediately. Don't mix
+                // any of the next client's input into that last batch.
+                let deadline = if disconnecting {
+                    last_flush
+                } else {
+                    last_flush + batch_interval
+                };
                 tokio::select! {
                     // RDP wheel input has no end event. The wlr backend
                     // turns a zero vector into wl_pointer.axis_stop.
@@ -615,7 +624,7 @@ impl LamcoInputHandler {
                             let _ = session_handle_clone.notify_pointer_axis(0.0, 0.0).await;
                         }
                     }
-                    Some(event) = input_rx.recv() => {
+                    Some(event) = input_rx.recv(), if !disconnecting => {
                         // Whatever the client just did is about to change the screen:
                         // take every captured frame again, so the first change isn't
                         // waiting on an idle sample.
@@ -628,8 +637,6 @@ impl LamcoInputHandler {
                                 }
                             }
                             InputEvent::ResetUnicode => high_surrogate = None,
-                            // The last press may still be in the unflushed batch.
-                            InputEvent::ReleaseModifiers => keyboard_batch.push(KeyInput::ReleaseModifiers),
                             InputEvent::Mouse(mouse) => {
                                 trace!("📥 Input queue: received mouse event");
                                 mouse_batch.push(mouse);
@@ -638,18 +645,23 @@ impl LamcoInputHandler {
                                 trace!("📥 Input queue: received touch frame");
                                 touch_batch.push(pdu);
                             }
-                            InputEvent::ResetTouch => {
+                            InputEvent::Disconnect { reset_touch } => {
+                                disconnecting = true;
+                                high_surrogate = None;
                                 touch_batch.clear();
-                                touch_clone.lock().await.reset();
-                                let _ = session_handle_clone.reset_touch().await;
+                                if reset_touch {
+                                    touch_clone.lock().await.reset();
+                                    let _ = session_handle_clone.reset_touch().await;
+                                }
                             }
                         }
                     }
 
                     // Armed only while something is queued: an always-on 10 ms tick
                     // woke the server 100 times a second with nothing to flush.
-                    () = tokio::time::sleep_until(tokio::time::Instant::from_std(last_flush + batch_interval)),
-                        if !(keyboard_batch.is_empty() && mouse_batch.is_empty() && touch_batch.is_empty()) => {
+                    () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)),
+                        if disconnecting || !(keyboard_batch.is_empty() && mouse_batch.is_empty() && touch_batch.is_empty()) => {
+                        let disconnected = std::mem::take(&mut disconnecting);
                         // Discard a queued batch instead of attempting it against a
                         // session the compositor has already torn down (PerConnection
                         // backends re-establish per client; there's a window between
@@ -662,11 +674,11 @@ impl LamcoInputHandler {
                                     "🔄 Input batching: discarding {} queued events — session invalid",
                                     discarded
                                 );
-                                held.0.clear();
                                 keyboard_batch.clear();
                                 mouse_batch.clear();
                                 touch_batch.clear();
                             }
+                            held.0.clear();
                             last_flush = Instant::now();
                             continue;
                         }
@@ -787,6 +799,16 @@ impl LamcoInputHandler {
                             }
                         }
 
+                        // A queued Ctrl+click must reach the compositor before
+                        // Ctrl is released, even when the client exits at once.
+                        if disconnected {
+                            keyboard_clone.lock().await.reset();
+                            for code in std::mem::take(&mut held.0) {
+                                if let Err(e) = session_handle_clone.notify_keyboard_keycode(code as i32, false).await {
+                                    warn!("Could not release modifier {code}: {e}");
+                                }
+                            }
+                        }
                         last_flush = Instant::now();
                     }
 
@@ -832,10 +854,10 @@ impl LamcoInputHandler {
 
     pub(super) async fn notify_disconnect(&self, reset_touch: bool) {
         if self.session_handle.session_type() == crate::session::SessionType::PortalGeneric {
-            let _ = self.input_tx.send(InputEvent::ReleaseModifiers).await;
-        }
-        if reset_touch {
-            let _ = self.input_tx.send(InputEvent::ResetTouch).await;
+            let _ = self
+                .input_tx
+                .send(InputEvent::Disconnect { reset_touch })
+                .await;
         }
     }
 
@@ -950,18 +972,6 @@ impl LamcoInputHandler {
     ) -> Result<(), InputError> {
         let event = match event {
             KeyInput::Key(event) => event,
-            KeyInput::ReleaseModifiers => {
-                keyboard_handler.lock().await.reset();
-                for code in std::mem::take(&mut held.0) {
-                    if let Err(e) = session_handle
-                        .notify_keyboard_keycode(code as i32, false)
-                        .await
-                    {
-                        warn!("Could not release modifier {code}: {e}");
-                    }
-                }
-                return Ok(());
-            }
             KeyInput::Tap(ch) => {
                 let keysym = 0x0100_0000 + u32::from(ch);
                 for pressed in [true, false] {
