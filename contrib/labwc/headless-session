@@ -1,0 +1,63 @@
+#!/bin/sh
+# Keep labwc alive for the caller's session, across server restarts.
+set -eu
+if [ "$#" -eq 0 ]; then
+    echo "usage: $0 command [args...]" >&2
+    exit 2
+fi
+
+runtime=$(mktemp -d "${XDG_RUNTIME_DIR:?}/lamco.XXXXXXXX")
+session=
+cleanup() {
+    # Only the process group created below belongs to this desktop.
+    if [ -n "$session" ]; then
+        kill -TERM "-$session" 2>/dev/null || :
+        wait "$session" 2>/dev/null || :
+    fi
+    rm -rf -- "$runtime"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+unset WAYLAND_SOCKET DISPLAY DBUS_SESSION_BUS_ADDRESS LABWC_PID
+export XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=wayland-0
+export XDG_CURRENT_DESKTOP=labwc:wlroots XDG_SESSION_TYPE=wayland
+export LABWC_UPDATE_ACTIVATION_ENV=0
+mkdir "$runtime/labwc"
+
+# No service directories. A failed capture cannot activate a desktop portal.
+cat >"$runtime/bus.conf" <<EOF
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow user="$(id -u)"/>
+    <allow own="*"/>
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+  </policy>
+</busconfig>
+EOF
+
+setsid dbus-run-session --config-file="$runtime/bus.conf" -- sh -eu -c '
+    WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman \
+        labwc -C "$XDG_RUNTIME_DIR/labwc" &
+    export LABWC_PID=$!
+    tries=0
+    until outputs=$(timeout --foreground 5 wlr-randr 2>/dev/null); do
+        if [ "$?" -eq 124 ] || [ "$tries" -ge 100 ] || ! kill -0 "$LABWC_PID" 2>/dev/null; then
+            echo "labwc failed to start" >&2
+            exit 1
+        fi
+        tries=$((tries + 1))
+        sleep 0.05
+    done
+    names=$(printf "%s\n" "$outputs" | sed "/^[[:space:]]/d; s/ .*//")
+    if [ "$names" != HEADLESS-1 ]; then
+        echo "expected a single HEADLESS-1 output" >&2
+        exit 1
+    fi
+    exec "$@"
+' sh "$@" <&0 &
+session=$!
+wait "$session"

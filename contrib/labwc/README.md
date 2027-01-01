@@ -1,5 +1,10 @@
 # A separate desktop with stock labwc
 
+To keep applications open when restarting Lamco, use the
+[headless session](#restart-lamco-without-closing-applications) below.
+
+## Native touch and client scaling
+
 Lamco starts one labwc process for the lifetime of the server. Its only
 output is `WL-1`. Windows on the login desktop stay on that desktop. Both
 sessions still run as the same Unix user and can access the same files.
@@ -63,3 +68,56 @@ then 1280 × 720 at 100%. A fullscreen Wayland application should see
 360 × 640 and then 1280 × 720 logical pixels. Check two independent
 contacts in each orientation. Disconnect with both fingers down and
 verify both are released before reconnecting.
+
+## Restart Lamco without closing applications
+
+[headless-session](headless-session) runs a command on a separate labwc
+desktop. Applications stay open on `HEADLESS-1` until the command exits,
+even if Lamco stops. Both desktops share the same Unix account. The
+private session bus has no service activation, so a failed capture
+cannot start a desktop picker.
+
+Install `wlr-randr`, `dbus-run-session` and `setsid` alongside labwc.
+Use the same build and a separate `headless.toml` with the usual listener,
+certificate and authentication settings.
+
+```toml
+[server]
+desktop_session = "at-start"
+unlock_on_sign_in = false
+
+[capture]
+labwc_virtual_output = false
+
+[display]
+output_management = true
+allow_resize = true
+resize_drives_output_mode = true
+dpi_aware = false
+
+[input]
+enable_touch = false
+```
+
+Start capture before the first connection so the client can request
+resolution changes. Set the scale on the host. This backend supports
+keyboard and pointer input only.
+
+The example uses `foot`. Connect, type in the remote terminal, then press
+Enter in the terminal that started the session. Reconnect to the same window.
+Ctrl-D at the prompt ends the desktop and closes its applications.
+
+```sh
+contrib/labwc/headless-session sh -c '
+    wlr-randr --output HEADLESS-1 --custom-mode 2202x1179@60Hz --scale 1.5 || exit 1
+    foot &
+    while :; do
+        lamco-rdp-server -c ./headless.toml &
+        server=$!
+        printf "Enter to restart Lamco, Ctrl-D to end the desktop\n"
+        read -r reply || exit 0
+        kill "$server" || :
+        wait "$server" || :
+    done
+'
+```
