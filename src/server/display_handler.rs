@@ -841,8 +841,6 @@ pub struct LamcoDisplayHandler {
     wayland_observers: WaylandObservers,
 }
 
-/// Round-trip time the multicodec refresh waits out (two of them) before
-/// replacing a settled H.264 tile, from the EGFX flow controller.
 /// Whether the EGFX flow controller is holding the encoder back until the
 /// client acknowledges what it already has.
 fn egfx_throttled(handler: &LamcoDisplayHandler) -> bool {
@@ -851,6 +849,23 @@ fn egfx_throttled(handler: &LamcoDisplayHandler) -> bool {
         .as_ref()
         .and_then(|s| s.flow_controller.lock().ok())
         .is_some_and(|fc| fc.should_throttle())
+}
+
+// With mixed frames an unchanged picture never enters the H.264 encoder.
+// Waiting for an IDR delays the tiles, then leaves the IDR due on every
+// idle iteration. Let the router decide when to revisit the picture.
+fn cached_refresh_due(
+    handler: &LamcoDisplayHandler,
+    mixed: Option<&crate::multicodec::MulticodecEngine>,
+    idr_due: bool,
+    now: Instant,
+) -> bool {
+    match mixed {
+        Some(engine) => engine.refresh_due(now, multicodec_rtt(handler)),
+        // Only the unpaced IDR needs this guard. A paced replay must reach
+        // the encoder gate to recover from an acknowledgement timeout.
+        None => idr_due && !egfx_throttled(handler),
+    }
 }
 
 fn multicodec_rtt(handler: &LamcoDisplayHandler) -> std::time::Duration {
@@ -5303,31 +5318,25 @@ impl LamcoDisplayHandler {
                     } else if let Some(cached) = replayable
                         && client_waiting
                         && !needs_init
-                        && video_encoder
-                            .as_ref()
-                            .is_some_and(VideoEncoder::is_periodic_idr_due)
-                        // The refresh is not paced, and it stays due until it
-                        // is encoded: offered while the encoder is throttled or
-                        // IronRDP holds sends back, it was dropped and offered
-                        // again at once, thousands of times a second until the
-                        // client caught up.
-                        && !egfx_throttled(&handler)
+                        && !paced_frame_pending
+                        && !output_suppression.holds_frames()
+                        && cached_refresh_due(
+                            &handler,
+                            multicodec.as_ref(),
+                            video_encoder.as_ref().is_some_and(VideoEncoder::is_periodic_idr_due),
+                            Instant::now(),
+                        )
                         && !egfx_sender
                             .as_ref()
                             .is_some_and(EgfxFrameSender::is_backpressured)
+                        // A tile can stay due while its byte budget refills.
+                        && (multicodec.is_none() || adaptive_fps.should_capture_frame())
                     {
-                        // The periodic refresh clears anything the client
-                        // got wrong (a region pixel-diff judged unchanged, a
-                        // decoder glitch). It rode on new frames, so on a
-                        // still screen it never came and artifacts stayed
-                        // until something moved.
-                        trace!("Periodic refresh from the cached frame {}", cached.frame_id);
+                        trace!("Refreshing from cached frame {}", cached.frame_id);
                         reoffered_paced = true;
                         let mut replay = cached.clone();
-                        // Only the picture is refreshed. Its cursor was handled when
-                        // the frame came; replayed, it would report a pointer the
-                        // compositor has since moved, hidden or taken to a monitor
-                        // the client isn't shown.
+                        // The original cursor and damage have already been handled.
+                        replay.damage_regions.clear();
                         replay.meta.cursor = None;
                         replay
                     } else if let Some(cached) = replayable
@@ -6953,9 +6962,6 @@ impl LamcoDisplayHandler {
                             backlogged,
                         );
                         if plan.is_empty() {
-                            if engine.refresh_due(now, rtt) {
-                                paced_frame_pending = true;
-                            }
                             continue;
                         }
 
@@ -7012,9 +7018,6 @@ impl LamcoDisplayHandler {
                                     && let Ok(mut fc) = s.flow_controller.lock()
                                 {
                                     fc.unack_frame(frame_id, 1);
-                                }
-                                if engine.refresh_due(now, rtt) {
-                                    paced_frame_pending = true;
                                 }
                             }
                             Err(e) => {
@@ -8569,6 +8572,29 @@ mod tests {
             Arc::new(ServiceRegistry::from_compositor(caps)),
             Arc::default(),
         )
+    }
+
+    #[tokio::test]
+    async fn a_still_picture_refreshes_when_its_tiles_settle() {
+        use crate::multicodec::{MulticodecConfig, MulticodecEngine};
+
+        let display = virtual_display();
+        let mut mixed = MulticodecEngine::new(MulticodecConfig::default(), 64, 64);
+        let pixels = [0u8; 64 * 64 * 4];
+        let start = Instant::now();
+        let first = mixed.plan(&pixels, 256, start, Duration::ZERO, false);
+        mixed.committed(&first, true, start);
+        assert!(!cached_refresh_due(&display, Some(&mixed), false, start));
+
+        let settled = start + Duration::from_millis(250);
+        assert!(cached_refresh_due(&display, Some(&mixed), false, settled));
+        let refresh = mixed.plan(&pixels, 256, settled, Duration::ZERO, false);
+        assert_eq!(refresh.lossless.len(), 1);
+        mixed.committed(&refresh, false, settled);
+
+        let later = start + Duration::from_secs(5);
+        assert!(!cached_refresh_due(&display, Some(&mixed), true, later));
+        assert!(cached_refresh_due(&display, None, true, later));
     }
 
     #[tokio::test]
