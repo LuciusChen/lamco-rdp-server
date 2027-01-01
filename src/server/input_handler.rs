@@ -451,71 +451,27 @@ fn decode_key(high: &mut Option<u16>, event: IronKeyboardEvent) -> Option<KeyInp
     }
 }
 
-/// Coalesce consecutive Move and RelMove events in a mouse-event batch.
-///
-/// Remote-desktop clients (notably mstsc) stream hundreds of mouse-move
-/// events per millisecond during window manipulation. Each event becomes a
-/// separate `wl_pointer.motion` request that must be flushed to the
-/// compositor. Under software-rendering load the compositor cannot drain
-/// the Wayland socket fast enough; flushes return EAGAIN/WouldBlock and the
-/// input subsystem fails.
-///
-/// Coalescing rules:
-/// - Consecutive `Move { x, y }` events collapse to a single Move with the
-///   latest position. Intermediate trail positions are visually equivalent
-///   to the final position from the compositor's perspective.
-/// - Consecutive `RelMove { x, y }` events sum into a single RelMove with
-///   the total delta. Equivalent end-effect.
-/// - When a Move/RelMove run is interrupted by the other variant, the
-///   pending run flushes before the new run starts.
-/// - Non-move events (buttons, scroll, etc.) pass through unchanged, but
-///   flush any pending Move/RelMove first so the button/scroll occurs at
-///   the final cursor position rather than at an arbitrary intermediate
-///   point.
-fn coalesce_mouse_batch(events: Vec<IronMouseEvent>) -> Vec<IronMouseEvent> {
-    if events.len() < 2 {
-        return events;
-    }
-    fn flush_pending(
-        out: &mut Vec<IronMouseEvent>,
-        abs: &mut Option<(u16, u16)>,
-        rel: &mut Option<(i32, i32)>,
-    ) {
-        if let Some((x, y)) = abs.take() {
-            out.push(IronMouseEvent::Move { x, y });
-        }
-        if let Some((dx, dy)) = rel.take() {
-            out.push(IronMouseEvent::RelMove { x: dx, y: dy });
-        }
-    }
+// Client order matters within a batch. A key release can follow a click
+// in the very same RDP input packet.
+enum QueuedInput {
+    Keyboard(KeyInput),
+    Mouse(IronMouseEvent),
+    Touch(TouchEventPdu),
+}
 
-    let mut out: Vec<IronMouseEvent> = Vec::with_capacity(events.len());
-    let mut pending_abs: Option<(u16, u16)> = None;
-    let mut pending_rel: Option<(i32, i32)> = None;
+// Bound motion bursts without moving the pointer across another input.
+fn queue_mouse(batch: &mut Vec<QueuedInput>, event: IronMouseEvent) {
+    use IronMouseEvent::{Move, RelMove};
+    use QueuedInput::Mouse;
 
-    for ev in events {
-        match ev {
-            IronMouseEvent::Move { x, y } => {
-                if pending_rel.is_some() {
-                    flush_pending(&mut out, &mut pending_abs, &mut pending_rel);
-                }
-                pending_abs = Some((x, y));
-            }
-            IronMouseEvent::RelMove { x, y } => {
-                if pending_abs.is_some() {
-                    flush_pending(&mut out, &mut pending_abs, &mut pending_rel);
-                }
-                let (dx, dy) = pending_rel.unwrap_or((0, 0));
-                pending_rel = Some((dx.saturating_add(x), dy.saturating_add(y)));
-            }
-            other => {
-                flush_pending(&mut out, &mut pending_abs, &mut pending_rel);
-                out.push(other);
-            }
+    match (batch.last_mut(), event) {
+        (Some(Mouse(last @ Move { .. })), next @ Move { .. }) => *last = next,
+        (Some(Mouse(RelMove { x, y })), RelMove { x: dx, y: dy }) => {
+            *x = x.saturating_add(dx);
+            *y = y.saturating_add(dy);
         }
+        (_, event) => batch.push(Mouse(event)),
     }
-    flush_pending(&mut out, &mut pending_abs, &mut pending_rel);
-    out
 }
 
 /// Lamco RDP input handler that bridges IronRDP input events to Portal injection
@@ -583,12 +539,11 @@ impl LamcoInputHandler {
         let touch_clone = Arc::clone(&touch_handler);
 
         tokio::spawn(async move {
-            let mut keyboard_batch = Vec::with_capacity(16);
+            let mut batch = Vec::with_capacity(16);
+            let mut mouse_pending = false;
             let mut high_surrogate = None;
             let mut held = HeldKeys::default();
             let mut disconnecting = false;
-            let mut mouse_batch = Vec::with_capacity(16);
-            let mut touch_batch = Vec::with_capacity(16);
             let mut scroll = ScrollRemainder::default();
             let mut scroll_end = None;
             let mut last_flush = Instant::now();
@@ -641,7 +596,7 @@ impl LamcoInputHandler {
                     // RDP wheel input has no end event. The wlr backend
                     // turns a zero vector into wl_pointer.axis_stop.
                     () = tokio::time::sleep_until(scroll_end.unwrap_or_else(tokio::time::Instant::now)),
-                        if scroll_end.is_some() && mouse_batch.is_empty() => {
+                        if scroll_end.is_some() && !mouse_pending => {
                         scroll_end = None;
                         scroll = ScrollRemainder::default();
                         if session_handle_clone.session_type() == crate::session::SessionType::PortalGeneric {
@@ -657,22 +612,23 @@ impl LamcoInputHandler {
                             InputEvent::Keyboard(kbd) => {
                                 trace!("📥 Input queue: received keyboard event");
                                 if let Some(key) = decode_key(&mut high_surrogate, kbd) {
-                                    keyboard_batch.push(key);
+                                    batch.push(QueuedInput::Keyboard(key));
                                 }
                             }
                             InputEvent::ResetUnicode => high_surrogate = None,
                             InputEvent::Mouse(mouse) => {
                                 trace!("📥 Input queue: received mouse event");
-                                mouse_batch.push(mouse);
+                                queue_mouse(&mut batch, mouse);
+                                mouse_pending = true;
                             }
                             InputEvent::Touch(pdu) => {
                                 trace!("📥 Input queue: received touch frame");
-                                touch_batch.push(pdu);
+                                batch.push(QueuedInput::Touch(pdu));
                             }
                             InputEvent::Disconnect { reset_touch } => {
                                 disconnecting = true;
                                 high_surrogate = None;
-                                touch_batch.clear();
+                                batch.retain(|event| !matches!(event, QueuedInput::Touch(_)));
                                 if reset_touch {
                                     touch_clone.lock().await.reset();
                                     let _ = session_handle_clone.reset_touch().await;
@@ -684,24 +640,17 @@ impl LamcoInputHandler {
                     // Armed only while something is queued: an always-on 10 ms tick
                     // woke the server 100 times a second with nothing to flush.
                     () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)),
-                        if disconnecting || !(keyboard_batch.is_empty() && mouse_batch.is_empty() && touch_batch.is_empty()) => {
+                        if disconnecting || !batch.is_empty() => {
                         let disconnected = std::mem::take(&mut disconnecting);
+                        mouse_pending = false;
                         // Discard a queued batch instead of attempting it against a
                         // session the compositor has already torn down (PerConnection
                         // backends re-establish per client; there's a window between
                         // teardown and the next client's establish where input can
                         // still be queued here).
                         if !session_handle_clone.is_session_valid() {
-                            let discarded = keyboard_batch.len() + mouse_batch.len() + touch_batch.len();
-                            if discarded > 0 {
-                                trace!(
-                                    "🔄 Input batching: discarding {} queued events — session invalid",
-                                    discarded
-                                );
-                                keyboard_batch.clear();
-                                mouse_batch.clear();
-                                touch_batch.clear();
-                            }
+                            trace!("Input session invalid, discarding {} events", batch.len());
+                            batch.clear();
                             held = HeldKeys::default();
                             last_flush = Instant::now();
                             continue;
@@ -710,116 +659,62 @@ impl LamcoInputHandler {
                         // refuse each of these, and each refusal was a warning.
                         if session_handle_clone.input_granted() == Some(false) {
                             held = HeldKeys::default();
-                            keyboard_batch.clear();
-                            mouse_batch.clear();
-                            touch_batch.clear();
+                            batch.clear();
                             last_flush = Instant::now();
                             continue;
                         }
 
-                        // Process keyboard batch
-                        if !keyboard_batch.is_empty() {
-                            trace!("🔄 Input batching: flushing {} keyboard events", keyboard_batch.len());
-                        }
-                        for kbd_event in keyboard_batch.drain(..) {
-                            if let Err(e) = Self::handle_keyboard_event_impl(
-                                &session_handle_clone,
-                                &keyboard_clone,
-                                &mut held,
-                                kbd_event
-                            ).await {
-                                let count = consecutive_kbd_errors.fetch_add(1, Ordering::Relaxed) + 1;
+                        let mut events = batch.drain(..).peekable();
+                        while let Some(event) = events.next() {
+                            // EIS stages pointer events. Submit the run before the next
+                            // key or touch so it sees the modifier state of the click.
+                            let commit_pointer = matches!(event, QueuedInput::Mouse(_))
+                                && !matches!(events.peek(), Some(QueuedInput::Mouse(_)));
+                            let (kind, errors, result) = match event {
+                                QueuedInput::Keyboard(key) => (
+                                    "Keyboard", &consecutive_kbd_errors,
+                                    Self::handle_keyboard_event_impl(
+                                        &session_handle_clone, &keyboard_clone, &mut held, key
+                                    ).await,
+                                ),
+                                QueuedInput::Mouse(mouse) => {
+                                    if matches!(mouse, IronMouseEvent::VerticalScroll { .. }
+                                        | IronMouseEvent::HorizontalScroll { .. } | IronMouseEvent::Scroll { .. })
+                                        && session_handle_clone.session_type() == crate::session::SessionType::PortalGeneric {
+                                        scroll_end = Some(tokio::time::Instant::now() + tokio::time::Duration::from_millis(100));
+                                    }
+                                    let result = Self::handle_mouse_event_impl(
+                                        &session_handle_clone, &mouse_clone, &coord_clone,
+                                        mouse, &mut scroll, primary_stream.load(Ordering::Acquire)
+                                    ).await;
+                                    ("Mouse", &consecutive_mouse_errors, result)
+                                }
+                                QueuedInput::Touch(pdu) => (
+                                    "Touch", &consecutive_touch_errors,
+                                    Self::handle_touch_event_impl(
+                                        &session_handle_clone, &touch_clone, &coord_clone,
+                                        pdu, primary_stream.load(Ordering::Acquire)
+                                    ).await,
+                                ),
+                            };
+                            if let Err(e) = result {
+                                let count = errors.fetch_add(1, Ordering::Relaxed) + 1;
                                 if count == 1 {
-                                    warn!("Keyboard injection failed: {e}");
+                                    warn!("{kind} injection failed: {e}");
                                 } else if count.is_power_of_two() {
-                                    warn!("Keyboard injection failed ({count} consecutive): {e}");
+                                    warn!("{kind} injection failed ({count} consecutive): {e}");
                                 }
                                 maybe_recover_input_session(count);
                             } else {
-                                let prev = consecutive_kbd_errors.swap(0, Ordering::Relaxed);
+                                let prev = errors.swap(0, Ordering::Relaxed);
                                 if prev > 1 {
-                                    info!("Portal keyboard injection recovered after {prev} failures");
+                                    info!("{kind} injection recovered after {prev} failures");
                                 }
                             }
-                        }
-
-                        // Process mouse batch — coalesce consecutive Move/RelMove
-                        // first to limit Wayland flush count under mstsc-style
-                        // bursts (see coalesce_mouse_batch for rules).
-                        let coalesced: Vec<IronMouseEvent> =
-                            coalesce_mouse_batch(std::mem::take(&mut mouse_batch));
-                        let coalesced_nonempty = !coalesced.is_empty();
-                        if coalesced_nonempty {
-                            trace!(
-                                "🔄 Input batching: flushing {} mouse events (after coalesce)",
-                                coalesced.len()
-                            );
-                        }
-                        for mouse_event in coalesced {
-                            if matches!(mouse_event, IronMouseEvent::VerticalScroll { .. }
-                                | IronMouseEvent::HorizontalScroll { .. } | IronMouseEvent::Scroll { .. })
-                                && session_handle_clone.session_type() == crate::session::SessionType::PortalGeneric {
-                                scroll_end = Some(tokio::time::Instant::now() + tokio::time::Duration::from_millis(100));
-                            }
-                            if let Err(e) = Self::handle_mouse_event_impl(
-                                &session_handle_clone,
-                                &mouse_clone,
-                                &coord_clone,
-                                mouse_event,
-                                &mut scroll,
-                                primary_stream.load(Ordering::Acquire)
-                            ).await {
-                                let count = consecutive_mouse_errors.fetch_add(1, Ordering::Relaxed) + 1;
-                                if count == 1 {
-                                    warn!("Mouse injection failed: {e}");
-                                } else if count.is_power_of_two() {
-                                    warn!("Mouse injection failed ({count} consecutive): {e}");
-                                }
-                                maybe_recover_input_session(count);
-                            } else {
-                                let prev = consecutive_mouse_errors.swap(0, Ordering::Relaxed);
-                                if prev > 1 {
-                                    info!("Portal mouse injection recovered after {prev} failures");
-                                }
-                            }
-                        }
-                        // Commit any pointer-device (button/scroll) events staged
-                        // above as one atomic EIS frame. No-op for non-EIS
-                        // strategies (each stage_* call already committed
-                        // immediately via the trait's default passthrough).
-                        if coalesced_nonempty
-                            && let Err(e) = session_handle_clone.commit_input_batch().await {
+                            if commit_pointer && let Err(e) = session_handle_clone.commit_input_batch().await {
                                 let count = consecutive_mouse_errors.fetch_add(1, Ordering::Relaxed) + 1;
                                 warn!("Mouse input batch commit failed: {e}");
                                 maybe_recover_input_session(count);
-                            }
-
-                        // Process touch batch. Never coalesced: each PDU can
-                        // carry DOWN/UP transitions the per-contact state
-                        // machine must see in order.
-                        if !touch_batch.is_empty() {
-                            trace!("🔄 Input batching: flushing {} touch frames", touch_batch.len());
-                        }
-                        for touch_pdu in touch_batch.drain(..) {
-                            if let Err(e) = Self::handle_touch_event_impl(
-                                &session_handle_clone,
-                                &touch_clone,
-                                &coord_clone,
-                                touch_pdu,
-                                primary_stream.load(Ordering::Acquire)
-                            ).await {
-                                let count = consecutive_touch_errors.fetch_add(1, Ordering::Relaxed) + 1;
-                                if count == 1 {
-                                    warn!("Touch injection failed: {e}");
-                                } else if count.is_power_of_two() {
-                                    warn!("Touch injection failed ({count} consecutive): {e}");
-                                }
-                                maybe_recover_input_session(count);
-                            } else {
-                                let prev = consecutive_touch_errors.swap(0, Ordering::Relaxed);
-                                if prev > 1 {
-                                    info!("Portal touch injection recovered after {prev} failures");
-                                }
                             }
                         }
 
@@ -1648,6 +1543,33 @@ impl ironrdp_server::ConnectionHandler for KeyboardLayoutConnectionHandler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_adjacent_pointer_motion_is_coalesced() {
+        use super::{
+            IronMouseEvent::{Move, RelMove},
+            KeyInput,
+            QueuedInput::{Keyboard, Mouse},
+            queue_mouse,
+        };
+
+        let mut batch = Vec::new();
+        queue_mouse(&mut batch, Move { x: 1, y: 1 });
+        queue_mouse(&mut batch, Move { x: 2, y: 2 });
+        batch.push(Keyboard(KeyInput::Tap('a')));
+        queue_mouse(&mut batch, Move { x: 3, y: 3 });
+        queue_mouse(&mut batch, RelMove { x: 5, y: 10 });
+        queue_mouse(&mut batch, RelMove { x: 1, y: -12 });
+        assert!(matches!(
+            batch.as_slice(),
+            [
+                Mouse(Move { x: 2, y: 2 }),
+                Keyboard(_),
+                Mouse(Move { x: 3, y: 3 }),
+                Mouse(RelMove { x: 6, y: -2 })
+            ]
+        ));
+    }
+
     #[test]
     fn one_up_balances_repeated_modifier_downs() {
         use lamco_rdp_input::keycodes::{KEY_A, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_RIGHTCTRL};
