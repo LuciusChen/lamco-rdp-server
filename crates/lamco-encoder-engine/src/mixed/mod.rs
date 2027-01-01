@@ -160,6 +160,8 @@ struct TileState {
     sent: Option<u64>,
     /// Fingerprint in the previous frame, for change activity.
     previous: Option<u64>,
+    /// The current pixels exceeded the lossless size limit.
+    costly: bool,
     last_change: Option<Instant>,
     /// Start of the current run of changes (reset after a gap).
     active_since: Option<Instant>,
@@ -173,6 +175,7 @@ impl TileState {
             owner: Owner::Unsent,
             sent: None,
             previous: None,
+            costly: false,
             last_change: None,
             active_since: None,
             lossy_since: None,
@@ -301,6 +304,7 @@ impl MulticodecEngine {
                 }
                 tile.last_change = Some(now);
                 tile.previous = Some(fp);
+                tile.costly = false;
             }
         }
         let large = changed_now * 100
@@ -327,12 +331,10 @@ impl MulticodecEngine {
                 h264_tiles.push(index);
                 continue;
             }
-            let rect = self.tile_rect(index);
-            if self.lossless_cost(frame, stride, rect)
-                > self.config.lossless_tile_max_bytes as usize
-            {
+            if self.costly(index, frame, stride) {
                 h264_tiles.push(index);
             } else {
+                let rect = self.tile_rect(index);
                 lossless.push(LosslessTile {
                     rect,
                     clearcodec: self.encode_lossless(frame, stride, rect),
@@ -358,12 +360,10 @@ impl MulticodecEngine {
             settled.sort_by_key(|&i| self.tiles[i].lossy_since);
             // Text and UI first; photo-like tiles only once none of those is
             // waiting, as they cost many times more for the same area.
-            let max_bytes = self.config.lossless_tile_max_bytes as usize;
             let mut costly = Vec::new();
             let mut cheap_left = false;
             for index in settled {
-                let rect = self.tile_rect(index);
-                if self.lossless_cost(frame, stride, rect) > max_bytes {
+                if self.costly(index, frame, stride) {
                     costly.push(index);
                     continue;
                 }
@@ -371,6 +371,7 @@ impl MulticodecEngine {
                     cheap_left = true;
                     break;
                 }
+                let rect = self.tile_rect(index);
                 let data = self.encode_lossless(frame, stride, rect);
                 self.refresh_tokens -= data.len() as f64;
                 lossless.push(LosslessTile {
@@ -484,9 +485,20 @@ impl MulticodecEngine {
         self.clearcodec.encode(&pixels, rect.width, rect.height)
     }
 
-    fn lossless_cost(&mut self, frame: &[u8], stride: usize, rect: TileRect) -> usize {
+    fn costly(&mut self, index: usize, frame: &[u8], stride: usize) -> bool {
+        if self.tiles[index].costly {
+            return true;
+        }
+        let rect = self.tile_rect(index);
         let pixels = tile_pixels(frame, stride, rect);
-        self.probe.encode(&pixels, rect.width, rect.height).len()
+        let size = self.probe.encode(&pixels, rect.width, rect.height).len();
+        if size <= self.config.lossless_tile_max_bytes as usize {
+            return false;
+        }
+        // Don't re-encode deferred photos on every refresh. A tile of at most
+        // 1024 pixels can get cheaper on the next ClearCodec glyph cache hit.
+        self.tiles[index].costly = usize::from(rect.width) * usize::from(rect.height) > 1024;
+        true
     }
 
     /// Merge horizontally adjacent tiles of each row into one rectangle, then
@@ -716,6 +728,45 @@ mod tests {
                 height: 64
             }]
         );
+    }
+
+    #[test]
+    fn a_glyph_cache_hit_can_make_an_edge_tile_cheap() {
+        let mut e = MulticodecEngine::new(MulticodecConfig::default(), 64, 16);
+        e.config.lossless_tile_max_bytes = 512;
+        let mut f = vec![0; 64 * 16 * 4];
+        for pair in f.chunks_exact_mut(8) {
+            pair[0] = 255;
+        }
+        assert!(e.costly(0, &f, 64 * 4));
+        assert!(!e.costly(0, &f, 64 * 4));
+    }
+
+    #[test]
+    fn a_deferred_tile_regains_priority_when_its_contents_get_cheaper() {
+        let mut e = engine();
+        e.config.refresh_kbps = 100;
+        let mut f = frame(0);
+        for pair in f.chunks_exact_mut(8) {
+            pair[0] = 255; // alternating pixels make every tile expensive
+        }
+        let mut t = Instant::now();
+        let plan = e.plan(&f, W * 4, t, Duration::ZERO, false);
+        e.committed(&plan, true, t);
+
+        t += Duration::from_millis(250);
+        let plan = e.plan(&f, W * 4, t, Duration::ZERO, false);
+        assert_eq!(plan.lossless.len(), 1);
+        e.committed(&plan, false, t);
+
+        paint(&mut f, 128, 0, 64, 64, 10);
+        t += Duration::from_millis(250);
+        let plan = e.plan(&f, W * 4, t, Duration::ZERO, false);
+        e.committed(&plan, true, t);
+
+        t += Duration::from_secs(1);
+        let plan = e.plan(&f, W * 4, t, Duration::ZERO, false);
+        assert_eq!(plan.lossless[0].rect, e.tile_rect(2));
     }
 
     #[test]
