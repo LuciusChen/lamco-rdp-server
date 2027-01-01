@@ -18,7 +18,7 @@
 //! color conversion)                      surface, video processing into
 //!       │                                the NV12 input surface (import.rs)
 //!       ▼                                     │
-//! Image::create_from (upload NV12 to surface) │
+//! Map the input surface or upload an image   │
 //!       │                                     │
 //!       ▼                                     ▼
 //! Picture (typestate: New → Begin → Render → End → Sync)
@@ -223,6 +223,7 @@ pub struct VaapiEncoder {
 
     /// NV12 image format for uploads
     nv12_format: VAImageFormat,
+    derive_input: bool,
 
     /// Color space configuration for conversion and VUI
     color_space: ColorSpaceConfig,
@@ -255,7 +256,9 @@ fn copy_nv12(
     }
 
     let (y, uv) = src.split_at(y_len);
-    for ((plane, pitch), offset) in [y, uv].into_iter().zip(pitches).zip(offsets) {
+    let (luma, chroma) = dst.split_at_mut_checked(offsets[1]).ok_or_else(invalid)?;
+    let luma = luma.get_mut(offsets[0]..).ok_or_else(invalid)?;
+    for ((plane, pitch), output) in [y, uv].into_iter().zip(pitches).zip([luma, chroma]) {
         if pitch < width {
             return Err(invalid());
         }
@@ -263,10 +266,7 @@ fn copy_nv12(
             .checked_mul(pitch)
             .ok_or_else(invalid)?;
         let end = last.checked_add(width).ok_or_else(invalid)?;
-        let rows = dst
-            .get_mut(offset..)
-            .and_then(|p| p.get_mut(..end))
-            .ok_or_else(invalid)?;
+        let rows = output.get_mut(..end).ok_or_else(invalid)?;
         for (row, data) in rows.chunks_mut(pitch).zip(plane.chunks_exact(width)) {
             row[..width].copy_from_slice(data);
         }
@@ -652,6 +652,7 @@ impl VaapiEncoder {
             bitrate_bps,
             qp_floor: None,
             nv12_format,
+            derive_input: true,
             color_space,
             nv12_scratch: Vec::new(),
             pack_slice_header,
@@ -694,30 +695,45 @@ impl VaapiEncoder {
         width: u32,
         height: u32,
     ) -> HardwareEncoderResult<()> {
-        let mut image = libva::Image::create_from(
-            &self.input_surfaces[input_idx],
-            self.nv12_format,
-            (width, height),
-            (width, height),
-        )
-        .map_err(|e| HardwareEncoderError::EncodeFailed(format!("Failed to create image: {e}")))?;
+        let surface = &self.input_surfaces[input_idx];
+        let size = (width, height);
+        let write = |mut image: libva::Image<'_>| {
+            let layout = image.image();
+            if layout.format.fourcc != self.nv12_format.fourcc || layout.num_planes != 2 {
+                return Err(HardwareEncoderError::EncodeFailed(
+                    "Expected a two-plane NV12 image".into(),
+                ));
+            }
+            let pitches = [layout.pitches[0] as usize, layout.pitches[1] as usize];
+            let offsets = [layout.offsets[0] as usize, layout.offsets[1] as usize];
+            copy_nv12(
+                nv12_data,
+                image.as_mut(),
+                width as usize,
+                height as usize,
+                pitches,
+                offsets,
+            )
+        };
 
-        let layout = image.image();
-        if layout.num_planes != 2 {
-            return Err(HardwareEncoderError::EncodeFailed(
-                "Expected two NV12 planes".into(),
-            ));
+        // create_from reads the old picture before writing it back. We overwrite
+        // both planes and the previous encode has already synced the surface.
+        if self.derive_input {
+            if let Ok(image) = libva::Image::derive_from(surface, size)
+                && write(image).is_ok()
+            {
+                return Ok(());
+            }
+            // The derived image must be unmapped before vaGetImage on this surface.
+            self.derive_input = false;
+            debug!("VA-API input surface is not directly writable as NV12, using image uploads");
         }
-        let pitches = [layout.pitches[0] as usize, layout.pitches[1] as usize];
-        let offsets = [layout.offsets[0] as usize, layout.offsets[1] as usize];
-        copy_nv12(
-            nv12_data,
-            image.as_mut(),
-            width as usize,
-            height as usize,
-            pitches,
-            offsets,
-        )
+
+        let image =
+            libva::Image::create_from(surface, self.nv12_format, size, size).map_err(|e| {
+                HardwareEncoderError::EncodeFailed(format!("Failed to create image: {e}"))
+            })?;
+        write(image)
     }
 
     /// Shared VA-API encode core: upload one NV12 frame and encode it with the
@@ -1605,11 +1621,12 @@ mod tests {
     }
 
     #[test]
-    fn nv12_upload_rejects_short_rows_and_truncated_planes() {
+    fn nv12_upload_rejects_short_rows_and_overlapping_or_truncated_planes() {
         let mut dst = [0; 24];
         for (pitches, offsets) in [
             ([4, 3], [0, 16]),
             ([4, 4], [0, 17]),
+            ([4, 4], [0, 15]),
             ([usize::MAX, 4], [0, 16]),
         ] {
             assert!(copy_nv12(&[0; 24], &mut dst, 4, 4, pitches, offsets).is_err());
