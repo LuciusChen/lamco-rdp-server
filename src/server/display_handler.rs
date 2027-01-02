@@ -1841,7 +1841,7 @@ impl LamcoDisplayHandler {
 
     async fn disconnect_input(&self) {
         if let Some(input) = self.input_handler.read().await.as_ref() {
-            input.notify_disconnect().await;
+            input.notify_disconnect();
         }
     }
 

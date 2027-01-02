@@ -57,12 +57,6 @@ impl RdpeiHandler for LamcoRdpeiHandler {
             return;
         }
         if let Err(e) = self.input_tx.try_send(InputEvent::Touch(pdu)) {
-            // Touch frames carry state transitions (DOWN/UP) the per-contact
-            // state machine must see in order — unlike a mouse Move, dropping
-            // one here would leave a contact stuck engaged. try_send only
-            // fails when the queue is genuinely full or the receiver is gone
-            // (connection tearing down), both already logged at that layer;
-            // this one line is enough to know it happened for this channel.
             tracing::error!("Failed to queue touch frame for batching: {e}");
         }
     }

@@ -86,7 +86,7 @@ use ironrdp_server::{
     TouchEventPdu,
 };
 use lamco_rdp_input::keycodes::KEY_LEFTSHIFT;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, mpsc::error::TrySendError};
 use tracing::{debug, error, info, trace, warn};
 
 use super::pipeline_decisions;
@@ -377,12 +377,10 @@ pub enum InputEvent {
     Keyboard(Arc<KeyBatch>),
     /// Mouse event from RDP client
     Mouse(IronMouseEvent),
-    /// MS-RDPEI touch frame from RDP client. Never coalesced or dropped:
-    /// unlike a mouse Move, a touch frame can carry a DOWN or UP transition
-    /// whose loss would desync the per-contact state machine.
+    /// MS-RDPEI contacts must stay in order with key and mouse events.
     Touch(TouchEventPdu),
-    /// Close the current batch before taking input from the next client.
-    Disconnect,
+    /// Finish the current input sequence after disconnect or lost transitions.
+    Reset,
 }
 
 // Limit each run to the size of the input worker's initial batch.
@@ -406,10 +404,7 @@ impl InputSender {
         }
     }
 
-    fn keyboard(
-        &self,
-        key: IronKeyboardEvent,
-    ) -> Result<(), mpsc::error::TrySendError<InputEvent>> {
+    fn keyboard(&self, key: IronKeyboardEvent) -> Result<(), TrySendError<InputEvent>> {
         let mut tail = self.tail.lock();
         if let Some(keys) = tail.upgrade() {
             let mut keys = keys.lock();
@@ -420,27 +415,28 @@ impl InputSender {
             }
         }
         let keys = Arc::new(KeyBatch::new(vec![key]));
-        self.tx.try_send(InputEvent::Keyboard(keys.clone()))?;
+        self.enqueue(InputEvent::Keyboard(keys.clone()))?;
         *tail = Arc::downgrade(&keys);
         Ok(())
     }
 
-    pub(super) fn try_send(
-        &self,
-        event: InputEvent,
-    ) -> Result<(), mpsc::error::TrySendError<InputEvent>> {
+    pub(super) fn try_send(&self, event: InputEvent) -> Result<(), TrySendError<InputEvent>> {
         let mut tail = self.tail.lock();
-        self.tx.try_send(event)?;
         *tail = Weak::new();
-        Ok(())
+        self.enqueue(event)
     }
 
-    async fn send(&self, event: InputEvent) {
-        if let Ok(permit) = self.tx.reserve().await {
-            let mut tail = self.tail.lock();
-            permit.send(event);
-            *tail = Weak::new();
+    // All producers hold the tail lock. Keep the last slot for an ordered
+    // reset so a lost key-up or touch-up cannot leave a modifier or contact
+    // held indefinitely. Mouse motion alone must not end a gesture.
+    fn enqueue(&self, event: InputEvent) -> Result<(), TrySendError<InputEvent>> {
+        if self.tx.capacity() <= 1 && !matches!(event, InputEvent::Reset) {
+            if matches!(event, InputEvent::Keyboard(_) | InputEvent::Touch(_)) {
+                self.tx.try_send(InputEvent::Reset)?;
+            }
+            return Err(TrySendError::Full(event));
         }
+        self.tx.try_send(event)
     }
 }
 
@@ -620,7 +616,7 @@ impl LamcoInputHandler {
             let mut mouse_pending = false;
             let mut high_surrogate = None;
             let mut held = HeldKeys::default();
-            let mut disconnecting = false;
+            let mut resetting = false;
             let mut scroll = WlrScroll::default();
             let mut last_flush = Instant::now();
             let batch_interval = tokio::time::Duration::from_millis(10);
@@ -661,9 +657,8 @@ impl LamcoInputHandler {
             };
 
             loop {
-                // A disconnect drains the current batch immediately. Don't mix
-                // any of the next client's input into that last batch.
-                let deadline = if disconnecting {
+                // Finish the current sequence before accepting more input.
+                let deadline = if resetting {
                     last_flush
                 } else {
                     last_flush + batch_interval
@@ -673,7 +668,7 @@ impl LamcoInputHandler {
                         if scroll.end.is_some() && !mouse_pending => {
                         scroll.stop(session_handle_clone.as_ref()).await;
                     }
-                    Some(event) = input_rx.recv(), if !disconnecting => {
+                    Some(event) = input_rx.recv(), if !resetting => {
                         // Whatever the client just did is about to change the screen:
                         // take every captured frame again, so the first change isn't
                         // waiting on an idle sample.
@@ -696,8 +691,8 @@ impl LamcoInputHandler {
                                 trace!("📥 Input queue: received touch frame");
                                 batch.push(QueuedInput::Touch(pdu));
                             }
-                            InputEvent::Disconnect => {
-                                disconnecting = true;
+                            InputEvent::Reset => {
+                                resetting = true;
                                 batch.retain(|event| !matches!(event, QueuedInput::Touch(_)));
                             }
                         }
@@ -706,8 +701,8 @@ impl LamcoInputHandler {
                     // Armed only while something is queued: an always-on 10 ms tick
                     // woke the server 100 times a second with nothing to flush.
                     () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)),
-                        if disconnecting || !batch.is_empty() => {
-                        let disconnected = std::mem::take(&mut disconnecting);
+                        if resetting || !batch.is_empty() => {
+                        let reset = std::mem::take(&mut resetting);
                         mouse_pending = false;
                         // A detached or view-only desktop drops the batch, but
                         // the local state still needs clearing on disconnect.
@@ -769,7 +764,7 @@ impl LamcoInputHandler {
 
                         // A queued Ctrl+click must reach the compositor before
                         // Ctrl is released, even when the client exits at once.
-                        if disconnected {
+                        if reset {
                             high_surrogate = None;
                             keyboard_clone.lock().await.reset();
                             *mouse_clone.lock().await = MouseHandler::new();
@@ -827,8 +822,9 @@ impl LamcoInputHandler {
         self.input_tx.clone()
     }
 
-    pub(super) async fn notify_disconnect(&self) {
-        self.input_tx.send(InputEvent::Disconnect).await;
+    pub(super) fn notify_disconnect(&self) {
+        // A full channel already ends with a reset.
+        let _ = self.input_tx.try_send(InputEvent::Reset);
     }
 
     /// Activate the input subsystem (deferred EIS creation).
@@ -1554,13 +1550,14 @@ mod tests {
         };
         use tokio::sync::mpsc::error::TrySendError::{Closed, Full};
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
         let sender = InputSender::new(tx);
         for _ in 0..super::INPUT_BATCH_SIZE {
             sender.keyboard(UnicodePressed(1)).unwrap();
         }
-        assert!(matches!(sender.keyboard(UnicodePressed(1)), Err(Full(_))));
+        assert!(matches!(sender.keyboard(UnicodeReleased(1)), Err(Full(_))));
         assert!(matches!(rx.try_recv(), Ok(InputEvent::Keyboard(_))));
+        assert!(matches!(rx.try_recv(), Ok(InputEvent::Reset)));
         sender.keyboard(UnicodePressed(1)).unwrap();
         rx.close();
         assert!(matches!(
@@ -1569,11 +1566,30 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn queued_keys_do_not_cross_other_input_or_disconnect() {
+    #[test]
+    fn lost_touch_resets_before_more_keys_can_join_the_previous_batch() {
+        use super::{InputEvent, InputSender, IronKeyboardEvent::UnicodePressed, TouchEventPdu};
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let sender = InputSender::new(tx);
+        sender.keyboard(UnicodePressed(1)).unwrap();
+        let touch = InputEvent::Touch(TouchEventPdu::new(0, vec![]));
+        assert!(sender.try_send(touch).is_err());
+        assert!(sender.keyboard(UnicodePressed(2)).is_err());
+        let Ok(InputEvent::Keyboard(keys)) = rx.try_recv() else {
+            panic!()
+        };
+        assert_eq!(keys.lock().len(), 1);
+        assert!(matches!(rx.try_recv(), Ok(InputEvent::Reset)));
+        sender.keyboard(UnicodePressed(3)).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(InputEvent::Keyboard(_))));
+    }
+
+    #[test]
+    fn queued_keys_do_not_cross_other_input_or_disconnect() {
         use super::{InputEvent, InputSender, IronKeyboardEvent::UnicodePressed, IronMouseEvent};
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel(5);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(6);
         let sender = InputSender::new(tx);
         let other = sender.clone();
         sender.keyboard(UnicodePressed(1)).unwrap();
@@ -1581,7 +1597,7 @@ mod tests {
             .try_send(InputEvent::Mouse(IronMouseEvent::Move { x: 1, y: 1 }))
             .unwrap();
         sender.keyboard(UnicodePressed(2)).unwrap();
-        other.send(InputEvent::Disconnect).await;
+        other.try_send(InputEvent::Reset).unwrap();
         sender.keyboard(UnicodePressed(3)).unwrap();
         for expected in 1..=3 {
             let InputEvent::Keyboard(keys) = rx.try_recv().unwrap() else {
@@ -1590,7 +1606,7 @@ mod tests {
             assert!(matches!(keys.lock().as_slice(), [UnicodePressed(n)] if *n == expected));
             match expected {
                 1 => assert!(matches!(rx.try_recv(), Ok(InputEvent::Mouse(_)))),
-                2 => assert!(matches!(rx.try_recv(), Ok(InputEvent::Disconnect))),
+                2 => assert!(matches!(rx.try_recv(), Ok(InputEvent::Reset))),
                 _ => assert!(rx.is_empty()),
             }
         }
