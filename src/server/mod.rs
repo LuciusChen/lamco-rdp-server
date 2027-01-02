@@ -1237,7 +1237,7 @@ impl LamcoRdpServer {
         let autodetect_probe_state = Arc::clone(&gfx_handler_state);
         info!("EGFX factory created for H.264/AVC420+AVC444 streaming");
 
-        let display_handler = Arc::new(LamcoDisplayHandler::new_detached(
+        let mut display_handler = LamcoDisplayHandler::new_detached(
             initial_width,
             initial_height,
             Some(graphics_tx),
@@ -1246,7 +1246,12 @@ impl LamcoRdpServer {
             Arc::clone(&config),
             Arc::clone(&service_registry),
             Arc::clone(&client_active_flag),
-        ));
+        );
+        #[cfg(feature = "portal-generic")]
+        {
+            display_handler.parent_frames = virtual_output.as_ref().and_then(|v| v.gpu.clone());
+        }
+        let display_handler = Arc::new(display_handler);
 
         // IronRDP decides which channels to offer before an on-connect
         // capture exists. The virtual output has a known resize path.

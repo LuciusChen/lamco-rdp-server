@@ -352,22 +352,53 @@ impl VideoEncoder {
     /// Encode a BGRA frame to H.264
     ///
     /// Returns the encoded frame data, or None if the encoder skipped the frame.
-    fn encode_bgra(
+    fn encode_picture(
         &mut self,
+        source: Option<&lamco_encoder_engine::DmabufDesc>,
         bgra_data: &[u8],
         width: u32,
         height: u32,
         timestamp_ms: u64,
     ) -> Result<Option<EncodedVideoFrame>, crate::egfx::EncoderError> {
         match self {
-            VideoEncoder::Avc420(encoder) => encoder
-                .encode_bgra(bgra_data, width, height, timestamp_ms)
-                .map(|opt| {
-                    opt.map(|frame| EncodedVideoFrame::Single {
-                        data: frame.data,
-                        is_keyframe: frame.is_keyframe,
+            VideoEncoder::Avc420(encoder) => {
+                if let Some(desc) = source
+                    && encoder.imports_dmabuf()
+                    && (desc.width, desc.height) == (width, height)
+                {
+                    match encoder.encode_dmabuf(desc, timestamp_ms) {
+                        Ok(frame) => {
+                            if frame.is_some() {
+                                debug!(
+                                    imported = encoder.last_imported(),
+                                    "Nested labwc DMA-BUF picture"
+                                );
+                            }
+                            return Ok(frame.map(|f| EncodedVideoFrame::Single {
+                                data: f.data,
+                                is_keyframe: f.is_keyframe,
+                            }));
+                        }
+                        Err(e) => {
+                            warn!("Nested labwc DMA-BUF import failed: {e}");
+                            #[cfg(feature = "h264")]
+                            encoder.disable_import();
+                            encoder.request_idr();
+                        }
+                    }
+                }
+                if encoder.imports_dmabuf() {
+                    debug!("Nested labwc picture via CPU");
+                }
+                encoder
+                    .encode_bgra(bgra_data, width, height, timestamp_ms)
+                    .map(|opt| {
+                        opt.map(|frame| EncodedVideoFrame::Single {
+                            data: frame.data,
+                            is_keyframe: frame.is_keyframe,
+                        })
                     })
-                }),
+            }
             VideoEncoder::Avc444(encoder) => encoder
                 .encode_bgra(bgra_data, width, height, timestamp_ms)
                 .map(|opt| {
@@ -628,6 +659,9 @@ pub struct LamcoDisplayHandler {
     /// copied. Closed only while a source that keeps sending shows a still
     /// desktop; see `lamco_pipewire::gate`.
     frame_gate: lamco_pipewire::FrameGate,
+    #[cfg(feature = "portal-generic")]
+    pub(super) parent_frames:
+        Option<crate::session::strategies::portal_generic::virtual_output::gpu::Frames>,
 
     /// The desktop size from before a connection presented fewer outputs than
     /// the host has, put back when a later connection presents them all.
@@ -1275,6 +1309,8 @@ impl LamcoDisplayHandler {
             client_monitors: Arc::default(),
             client_scale_request: Arc::default(),
             frame_gate,
+            #[cfg(feature = "portal-generic")]
+            parent_frames: None,
             size_before_reduction: Arc::default(),
             stream_info: Arc::new(parking_lot::RwLock::new(vec![placeholder])),
             attached: Arc::default(),
@@ -6975,6 +7011,15 @@ impl LamcoDisplayHandler {
                         continue;
                     }
 
+                    #[cfg(feature = "portal-generic")]
+                    let parent_picture = self
+                        .parent_frames
+                        .as_ref()
+                        .and_then(|frames| frames.picture(frame.pts));
+                    #[cfg(feature = "portal-generic")]
+                    let source = parent_picture.as_ref().map(|pic| &pic.desc);
+                    #[cfg(not(feature = "portal-generic"))]
+                    let source = None;
                     if let Some(engine) = multicodec.as_mut() {
                         let now = std::time::Instant::now();
                         let rtt = multicodec_rtt(&handler);
@@ -7001,7 +7046,8 @@ impl LamcoDisplayHandler {
                         let mut h264: Option<Vec<u8>> = None;
                         if !plan.h264_regions.is_empty() {
                             match tokio::task::block_in_place(|| {
-                                encoder.encode_bgra(
+                                encoder.encode_picture(
+                                    source,
                                     frame_data,
                                     aligned_width,
                                     aligned_height,
@@ -7077,7 +7123,13 @@ impl LamcoDisplayHandler {
                     // (consistent with the Processing-frame log policy).
                     let encode_start = std::time::Instant::now();
                     let encode_result = tokio::task::block_in_place(|| {
-                        encoder.encode_bgra(frame_data, aligned_width, aligned_height, timestamp_ms)
+                        encoder.encode_picture(
+                            source,
+                            frame_data,
+                            aligned_width,
+                            aligned_height,
+                            timestamp_ms,
+                        )
                     });
                     let encode_elapsed = encode_start.elapsed();
                     iter_encode_time += encode_elapsed;
@@ -8215,6 +8267,8 @@ impl Clone for LamcoDisplayHandler {
             client_monitors: Arc::clone(&self.client_monitors),
             client_scale_request: Arc::clone(&self.client_scale_request),
             frame_gate: self.frame_gate.clone(),
+            #[cfg(feature = "portal-generic")]
+            parent_frames: self.parent_frames.clone(),
             size_before_reduction: Arc::clone(&self.size_before_reduction),
             cursor_strategy: Arc::clone(&self.cursor_strategy),
             autodetect_rtt: Arc::clone(&self.autodetect_rtt),

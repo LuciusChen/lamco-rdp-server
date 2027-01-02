@@ -57,6 +57,36 @@ pub fn map_dmabuf(desc: &DmabufDesc) -> EncoderResult<MappedPixels> {
     Ok(pixels)
 }
 
+/// Read a packed 32-bit, explicitly linear, local render buffer.
+/// Check the allocation before mapping any bytes from the producer.
+pub fn read_linear(desc: &DmabufDesc) -> EncoderResult<MappedPixels> {
+    let [plane] = desc.planes.as_slice() else {
+        return Err(EncoderError::EncodeFailed("expected a single plane".into()));
+    };
+    let size = plane
+        .fd
+        .as_ref()
+        .try_clone()
+        .and_then(|fd| File::from(fd).metadata())
+        .map_err(|e| EncoderError::EncodeFailed(e.to_string()))?
+        .len();
+    if desc.modifier != crate::frame::MODIFIER_LINEAR
+        || !matches!(
+            desc.fourcc,
+            crate::frame::FOURCC_XRGB8888 | crate::frame::FOURCC_ARGB8888
+        )
+        || u64::from(plane.stride) < u64::from(desc.width) * 4
+        || u64::from(plane.stride) * u64::from(desc.height) + u64::from(plane.offset) > size
+    {
+        return Err(EncoderError::EncodeFailed(
+            "invalid linear render buffer".into(),
+        ));
+    }
+    let pixels = map_directly(desc, plane)?;
+    COPIES.fetch_add(1, Ordering::Relaxed);
+    Ok(pixels)
+}
+
 fn read_dmabuf(desc: &DmabufDesc) -> EncoderResult<MappedPixels> {
     let plane = desc
         .planes

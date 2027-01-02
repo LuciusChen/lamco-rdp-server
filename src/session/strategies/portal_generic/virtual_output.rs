@@ -1,6 +1,6 @@
 //! The parent of a single nested labwc. Only labwc gets the other end of
-//! the socket pair. Capture still comes from the child via portal-generic;
-//! the parent never maps, copies or encodes a buffer.
+//! the socket pair. A GLES2 child can deliver linear buffers directly.
+//! A pixman child continues to supply portal-generic capture.
 use std::{
     collections::BTreeSet,
     env,
@@ -31,9 +31,12 @@ use wayland_server::{
     },
 };
 
+pub(crate) mod gpu;
+
 pub(crate) const NAME: &str = "WL-1";
 
 pub(crate) struct VirtualOutput {
+    pub(crate) gpu: Option<gpu::Frames>,
     socket: PathBuf,
     pid: u32,
     input: mpsc::Sender<Touch>,
@@ -84,9 +87,19 @@ impl VirtualOutput {
         if touch {
             handle.create_global::<Parent, wl_seat::WlSeat, _>(7, ());
         }
+        let gpu = (env::var("WLR_RENDERER").as_deref() == Ok("gles2")).then(|| {
+            handle.create_global::<Parent, gpu::Global, _>(3, ());
+            gpu::Frames::default()
+        });
         let (server, client) = UnixStream::pair()?;
         let labwc = handle.insert_client(server, Arc::new(()))?;
-        let mut child = Command::new("labwc")
+        let mut child = Command::new("labwc");
+        if gpu.is_some() {
+            // A fullscreen wl_shm application may otherwise be scanned out
+            // directly instead of being drawn into the linear GPU buffer.
+            child.env("WLR_SCENE_DISABLE_DIRECT_SCANOUT", "1");
+        }
+        let mut child = child
             .arg("-C")
             .arg(config)
             .env_remove("DISPLAY")
@@ -99,9 +112,10 @@ impl VirtualOutput {
             .context("starting nested labwc")?;
         let pid = child.id().context("labwc exited at startup")?;
         let (input, rx) = mpsc::channel(64);
+        let frames = gpu.clone();
         tokio::spawn(async move {
             tokio::select! {
-                result = Parent::run(&mut display, labwc, rx) => {
+                result = Parent::run(&mut display, labwc, rx, frames) => {
                     if let Err(e) = result {
                         tracing::error!("Nested Wayland display stopped: {e}");
                     }
@@ -109,7 +123,12 @@ impl VirtualOutput {
                 status = child.wait() => tracing::warn!("Nested labwc exited: {status:?}"),
             }
         });
-        let output = Arc::new(Self { socket, pid, input });
+        let output = Arc::new(Self {
+            gpu,
+            socket,
+            pid,
+            input,
+        });
         tokio::time::timeout(Duration::from_secs(5), async {
             while connect(&output.socket)?.is_none() {
                 ensure!(
@@ -148,6 +167,7 @@ impl VirtualOutput {
 
 #[derive(Default)]
 struct Parent {
+    gpu: Option<gpu::Frames>,
     surface: Option<wl_surface::WlSurface>,
     shell: Option<xdg_surface::XdgSurface>,
     toplevel: Option<xdg_toplevel::XdgToplevel>,
@@ -164,6 +184,7 @@ impl Parent {
         display: &mut Display<Self>,
         labwc: Client,
         mut input: mpsc::Receiver<Touch>,
+        gpu: Option<gpu::Frames>,
     ) -> Result<()> {
         let owned = display.as_fd().try_clone_to_owned()?;
         // SAFETY: AsyncFd owns this duplicate for the entire registration.
@@ -173,7 +194,10 @@ impl Parent {
         )]
         let fd = unsafe { AsyncFd::register_with_interest(owned, tokio::io::Interest::READABLE) }
             .map_err(std::io::Error::from)?;
-        let mut state = Self::default();
+        let mut state = Self {
+            gpu,
+            ..Self::default()
+        };
         let start = Instant::now();
         let mut refresh = tokio::time::interval(Duration::from_nanos(1_000_000_000 / 60));
         refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -346,7 +370,11 @@ dispatch!(wl_surface::WlSurface, |state, request, init| {
                 shell.configure(state.serial);
             }
             if let Some(buffer) = state.buffer.take() {
-                buffer.release();
+                if let Some(gpu) = &state.gpu {
+                    gpu.submit(buffer);
+                } else {
+                    buffer.release();
+                }
             }
         }
         _ => {}
@@ -431,7 +459,7 @@ mod tests {
         let mut data = vec![0; count as usize * 12];
         tokio::select! {
             biased;
-            result = Parent::run(&mut display, labwc, rx) => anyhow::bail!("display stopped: {result:?}"),
+            result = Parent::run(&mut display, labwc, rx, None) => anyhow::bail!("display stopped: {result:?}"),
             result = tokio::time::timeout(Duration::from_secs(1), reader.read_exact(&mut data)) => {
                 result??;
                 assert!(data.ends_with(&count.to_ne_bytes()));

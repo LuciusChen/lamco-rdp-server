@@ -401,7 +401,13 @@ impl SessionStrategy for PortalGenericStrategy {
                 .map_err(|e| anyhow::anyhow!("Get sources: {e}"))?;
             let captured_outputs: Vec<u32> = capture_sources.iter().map(|s| s.id).collect();
 
-            let stream_infos = if capture_sources.is_empty() {
+            let parent_capture = virtual_output.as_ref().is_some_and(|v| v.gpu.is_some());
+            let stream_infos = if parent_capture {
+                // The nested parent is the consumer. Starting ext-image-copy
+                // as well would ask labwc to render a second copy every frame.
+                anyhow::ensure!(capture_sources.len() == 1, "expected one nested output");
+                vec![]
+            } else if capture_sources.is_empty() {
                 warn!("portal-generic: No capturable sources found");
                 vec![]
             } else {
@@ -418,7 +424,7 @@ impl SessionStrategy for PortalGenericStrategy {
             };
 
             // Convert portal-generic StreamInfo to our StreamInfo
-            let streams: Vec<StreamInfo> = stream_infos
+            let mut streams: Vec<StreamInfo> = stream_infos
                 .iter()
                 .map(|s| StreamInfo {
                     node_id: s.node_id,
@@ -432,10 +438,22 @@ impl SessionStrategy for PortalGenericStrategy {
 
             // What the backend needs to keep an output's mapping up to date when
             // a resize changes its size: the parts the capture side reports once.
-            let mapping_meta: Vec<(u32, Option<String>, i32)> = stream_infos
+            let mut mapping_meta: Vec<(u32, Option<String>, i32)> = stream_infos
                 .iter()
                 .map(|s| (s.node_id, s.mapping_id.clone(), s.scale))
                 .collect();
+            if parent_capture {
+                let src = &capture_sources[0];
+                streams.push(StreamInfo {
+                    node_id: src.id,
+                    width: src.width,
+                    height: src.height,
+                    position_x: src.x,
+                    position_y: src.y,
+                    pipewire_serial: None,
+                });
+                mapping_meta.push((src.id, Some(format!("output:{}", src.name)), src.scale));
+            }
             // The backend places an absolute pointer position on the output its
             // stream shows, through this table. The D-Bus portal fills it in when
             // a session starts; this embedded session has to, or every position
@@ -498,6 +516,7 @@ impl SessionStrategy for PortalGenericStrategy {
             let handle = PortalGenericSessionHandle {
                 session_id,
                 virtual_output,
+                target_fps,
                 input_backend: Arc::new(Mutex::new(input_backend)),
                 uinput_pointer,
                 pointer_backend,
@@ -946,6 +965,7 @@ pub struct PortalGenericSessionHandle {
     /// The Wayland thread's capture command channel, for one-shot captures that make the
     /// compositor repaint (see `SessionHandle::prompt_repaint`).
     repaint_tx: std::sync::mpsc::Sender<xdg_desktop_portal_generic::wayland::CaptureCommand>,
+    target_fps: Option<u32>,
     /// The wl_output global names of the captured outputs (the capture sources' ids).
     captured_outputs: Vec<u32>,
 }
@@ -1060,6 +1080,12 @@ impl SessionHandle for PortalGenericSessionHandle {
 
         info!("portal-generic: Using direct frame channel (bypassing PipeWire)");
 
+        if let Some(gpu) = self.virtual_output.as_ref().and_then(|v| v.gpu.as_ref()) {
+            info!("Nested labwc: taking linear DMA-BUFs from the Wayland parent");
+            return PipeWireAccess::DirectChannel(
+                gpu.capture(self.target_fps.unwrap_or(60), self.captured_outputs[0]),
+            );
+        }
         // Bridge RawFrame (portal crate) -> RawFrameData (pipewire crate)
         let (tx, rx) = std::sync::mpsc::sync_channel(256);
         if let Err(e) = std::thread::Builder::new()
