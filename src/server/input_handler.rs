@@ -74,7 +74,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::Instant,
@@ -354,7 +354,7 @@ fn map_iron_button(button: IronMouseButton) -> (MouseButton, i32) {
 #[derive(Debug)]
 pub enum InputEvent {
     /// Keyboard event from RDP client
-    Keyboard(IronKeyboardEvent),
+    Keyboard(Arc<KeyBatch>),
     ResetUnicode,
     /// Mouse event from RDP client
     Mouse(IronMouseEvent),
@@ -366,6 +366,65 @@ pub enum InputEvent {
     Disconnect {
         reset_touch: bool,
     },
+}
+
+// Limit each run to the size of the input worker's initial batch.
+const INPUT_BATCH_SIZE: usize = 16;
+type KeyBatch = parking_lot::Mutex<Vec<IronKeyboardEvent>>;
+
+// The input callbacks are synchronous. A single Unicode commit can fill
+// the channel with press/release pairs while the consumer is injecting the
+// previous batch. Share one slot for adjacent keys until it is drained.
+#[derive(Clone)]
+pub struct InputSender {
+    tx: mpsc::Sender<InputEvent>,
+    tail: Arc<parking_lot::Mutex<Weak<KeyBatch>>>,
+}
+
+impl InputSender {
+    fn new(tx: mpsc::Sender<InputEvent>) -> Self {
+        Self {
+            tx,
+            tail: Arc::default(),
+        }
+    }
+
+    fn keyboard(
+        &self,
+        key: IronKeyboardEvent,
+    ) -> Result<(), mpsc::error::TrySendError<InputEvent>> {
+        let mut tail = self.tail.lock();
+        if let Some(keys) = tail.upgrade() {
+            let mut keys = keys.lock();
+            // An empty vector means the receiver has already taken this run.
+            if !keys.is_empty() && keys.len() < INPUT_BATCH_SIZE && !self.tx.is_closed() {
+                keys.push(key);
+                return Ok(());
+            }
+        }
+        let keys = Arc::new(KeyBatch::new(vec![key]));
+        self.tx.try_send(InputEvent::Keyboard(keys.clone()))?;
+        *tail = Arc::downgrade(&keys);
+        Ok(())
+    }
+
+    pub(super) fn try_send(
+        &self,
+        event: InputEvent,
+    ) -> Result<(), mpsc::error::TrySendError<InputEvent>> {
+        let mut tail = self.tail.lock();
+        self.tx.try_send(event)?;
+        *tail = Weak::new();
+        Ok(())
+    }
+
+    async fn send(&self, event: InputEvent) {
+        if let Ok(permit) = self.tx.reserve().await {
+            let mut tail = self.tail.lock();
+            permit.send(event);
+            *tail = Weak::new();
+        }
+    }
 }
 
 enum KeyInput {
@@ -499,7 +558,7 @@ pub struct LamcoInputHandler {
     primary_stream_id: Arc<std::sync::atomic::AtomicU32>,
 
     /// Input event queue sender (for multiplexer - bounded with drop policy)
-    input_tx: mpsc::Sender<InputEvent>,
+    input_tx: InputSender,
 
     /// When the client last moved or clicked its pointer. The display
     /// handler holds back PointerPosition while this is recent: the client
@@ -539,7 +598,7 @@ impl LamcoInputHandler {
         let touch_clone = Arc::clone(&touch_handler);
 
         tokio::spawn(async move {
-            let mut batch = Vec::with_capacity(16);
+            let mut batch = Vec::with_capacity(INPUT_BATCH_SIZE);
             let mut mouse_pending = false;
             let mut high_surrogate = None;
             let mut held = HeldKeys::default();
@@ -609,10 +668,12 @@ impl LamcoInputHandler {
                         // waiting on an idle sample.
                         frame_gate.open();
                         match event {
-                            InputEvent::Keyboard(kbd) => {
-                                trace!("📥 Input queue: received keyboard event");
-                                if let Some(key) = decode_key(&mut high_surrogate, kbd) {
-                                    batch.push(QueuedInput::Keyboard(key));
+                            InputEvent::Keyboard(keys) => {
+                                let keys = std::mem::take(&mut *keys.lock());
+                                for kbd in keys {
+                                    if let Some(key) = decode_key(&mut high_surrogate, kbd) {
+                                        batch.push(QueuedInput::Keyboard(key));
+                                    }
                                 }
                             }
                             InputEvent::ResetUnicode => high_surrogate = None,
@@ -759,7 +820,7 @@ impl LamcoInputHandler {
             coordinate_transformer,
             touch_handler,
             primary_stream_id,
-            input_tx,
+            input_tx: InputSender::new(input_tx),
             last_client_pointer: Arc::new(std::sync::Mutex::new(None)),
         })
     }
@@ -767,14 +828,13 @@ impl LamcoInputHandler {
     /// Clone of the input event queue sender, for feeding events into the
     /// same batching pipeline from outside the mouse/keyboard callbacks
     /// (currently used by the RDPEI DVC handler for touch frames).
-    pub fn input_sender(&self) -> mpsc::Sender<InputEvent> {
+    pub fn input_sender(&self) -> InputSender {
         self.input_tx.clone()
     }
 
     pub(super) async fn notify_disconnect(&self, reset_touch: bool) {
         if self.session_handle.session_type() == crate::session::SessionType::PortalGeneric {
-            let _ = self
-                .input_tx
+            self.input_tx
                 .send(InputEvent::Disconnect { reset_touch })
                 .await;
         }
@@ -825,7 +885,7 @@ impl LamcoInputHandler {
         info!("🔄 Input handler: Client reconnected, resetting state");
 
         // Reset in queue order, after any units still waiting from the old client.
-        let _ = self.input_tx.send(InputEvent::ResetUnicode).await;
+        self.input_tx.send(InputEvent::ResetUnicode).await;
         {
             let mut kbd = self.keyboard_handler.lock().await;
             *kbd = KeyboardHandler::new();
@@ -1383,7 +1443,7 @@ impl RdpServerInputHandler for LamcoInputHandler {
             return;
         }
         trace!("⌨️  Input multiplexer: routing keyboard to queue");
-        if let Err(e) = self.input_tx.try_send(InputEvent::Keyboard(event)) {
+        if let Err(e) = self.input_tx.keyboard(event) {
             error!("Failed to queue keyboard event for batching: {}", e);
         }
     }
@@ -1543,6 +1603,86 @@ impl ironrdp_server::ConnectionHandler for KeyboardLayoutConnectionHandler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unicode_burst_preserves_presses_and_releases() {
+        use super::{
+            InputEvent, InputSender,
+            IronKeyboardEvent::{UnicodePressed, UnicodeReleased},
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        let sender = InputSender::new(tx);
+        let mut expected = Vec::new();
+        for unit in "中文🙂".repeat(180).encode_utf16() {
+            sender.keyboard(UnicodePressed(unit)).unwrap();
+            sender.keyboard(UnicodeReleased(unit)).unwrap();
+            expected.extend([(unit, true), (unit, false)]);
+        }
+        let mut received = Vec::new();
+        while let Ok(InputEvent::Keyboard(keys)) = rx.try_recv() {
+            for key in std::mem::take(&mut *keys.lock()) {
+                received.push(match key {
+                    UnicodePressed(u) => (u, true),
+                    UnicodeReleased(u) => (u, false),
+                    _ => unreachable!(),
+                });
+            }
+        }
+        assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn key_slots_are_bounded_and_stop_accepting_keys_on_close() {
+        use super::{
+            InputEvent, InputSender,
+            IronKeyboardEvent::{UnicodePressed, UnicodeReleased},
+        };
+        use tokio::sync::mpsc::error::TrySendError::{Closed, Full};
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let sender = InputSender::new(tx);
+        for _ in 0..super::INPUT_BATCH_SIZE {
+            sender.keyboard(UnicodePressed(1)).unwrap();
+        }
+        assert!(matches!(sender.keyboard(UnicodePressed(1)), Err(Full(_))));
+        assert!(matches!(rx.try_recv(), Ok(InputEvent::Keyboard(_))));
+        sender.keyboard(UnicodePressed(1)).unwrap();
+        rx.close();
+        assert!(matches!(
+            sender.keyboard(UnicodeReleased(1)),
+            Err(Closed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn queued_keys_do_not_cross_other_input_or_disconnect() {
+        use super::{InputEvent, InputSender, IronKeyboardEvent::UnicodePressed, IronMouseEvent};
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(5);
+        let sender = InputSender::new(tx);
+        let other = sender.clone();
+        sender.keyboard(UnicodePressed(1)).unwrap();
+        other
+            .try_send(InputEvent::Mouse(IronMouseEvent::Move { x: 1, y: 1 }))
+            .unwrap();
+        sender.keyboard(UnicodePressed(2)).unwrap();
+        other
+            .send(InputEvent::Disconnect { reset_touch: false })
+            .await;
+        sender.keyboard(UnicodePressed(3)).unwrap();
+        for expected in 1..=3 {
+            let InputEvent::Keyboard(keys) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(matches!(keys.lock().as_slice(), [UnicodePressed(n)] if *n == expected));
+            match expected {
+                1 => assert!(matches!(rx.try_recv(), Ok(InputEvent::Mouse(_)))),
+                2 => assert!(matches!(rx.try_recv(), Ok(InputEvent::Disconnect { .. }))),
+                _ => assert!(rx.is_empty()),
+            }
+        }
+    }
+
     #[test]
     fn only_adjacent_pointer_motion_is_coalesced() {
         use super::{

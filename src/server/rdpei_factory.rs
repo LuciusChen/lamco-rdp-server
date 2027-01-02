@@ -16,15 +16,15 @@ use ironrdp_server::{
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use super::input_handler::InputEvent;
+use super::input_handler::{InputEvent, InputSender};
 
 pub struct LamcoRdpeiFactory {
-    input_tx: mpsc::Sender<InputEvent>,
+    input_tx: InputSender,
     event_sender: Option<mpsc::UnboundedSender<ServerEvent>>,
 }
 
 impl LamcoRdpeiFactory {
-    pub fn new(input_tx: mpsc::Sender<InputEvent>) -> Self {
+    pub fn new(input_tx: InputSender) -> Self {
         Self {
             input_tx,
             event_sender: None,
@@ -47,7 +47,7 @@ impl RdpeiServerFactory for LamcoRdpeiFactory {
 }
 
 struct LamcoRdpeiHandler {
-    input_tx: mpsc::Sender<InputEvent>,
+    input_tx: InputSender,
 }
 
 impl RdpeiHandler for LamcoRdpeiHandler {
@@ -79,7 +79,7 @@ impl std::fmt::Debug for LamcoRdpeiFactory {
 }
 
 /// Build the RDPEI factory sharing the same input queue as mouse/keyboard.
-pub(crate) fn create_rdpei_factory(input_tx: mpsc::Sender<InputEvent>) -> LamcoRdpeiFactory {
+pub(crate) fn create_rdpei_factory(input_tx: InputSender) -> LamcoRdpeiFactory {
     debug!("RDPEI factory created");
     LamcoRdpeiFactory::new(input_tx)
 }
