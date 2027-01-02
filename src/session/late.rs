@@ -119,6 +119,11 @@ impl SessionHandle for LateSession {
         }
     }
 
+    fn uses_wlr_pointer(&self) -> bool {
+        self.input()
+            .is_some_and(|session| session.uses_wlr_pointer())
+    }
+
     async fn notify_keyboard_keycode(&self, keycode: i32, pressed: bool) -> Result<()> {
         match self.input() {
             Some(session) => session.notify_keyboard_keycode(keycode, pressed).await,

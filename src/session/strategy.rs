@@ -262,6 +262,12 @@ pub trait SessionHandle: Send + Sync {
 
     // === Input Injection Methods ===
 
+    /// The embedded wlr pointer uses fixed-point wheel deltas and a zero
+    /// vector to end a scroll. A virtual keyboard alone does not imply this.
+    fn uses_wlr_pointer(&self) -> bool {
+        false
+    }
+
     async fn notify_keyboard_keycode(&self, keycode: i32, pressed: bool) -> Result<()>;
 
     /// Send a keyboard event by XKB keysym (for Unicode input).

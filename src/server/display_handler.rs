@@ -1734,15 +1734,13 @@ impl LamcoDisplayHandler {
         }
     }
 
-    /// Set input handler reference for reconnection notifications
-    ///
-    /// Must be called after input handler is created to enable reconnection reset.
+    /// Share the input handler with the display pipeline and disconnect hook.
     pub async fn set_input_handler(
         &self,
         handler: Arc<crate::server::input_handler::LamcoInputHandler>,
     ) {
         *self.input_handler.write().await = Some((*handler).clone());
-        info!("Input handler reference set for reconnection notifications");
+        debug!("Input handler attached");
     }
 
     async fn begin_activation(&mut self, handles: &ironrdp_server::autodetect::AutoDetectHandles) {
@@ -1810,12 +1808,8 @@ impl LamcoDisplayHandler {
     }
 
     async fn disconnect_input(&self) {
-        // Only a real disconnect ends a key sequence. A display resize
-        // can also run the reconnect hook while a modifier is still held.
         if let Some(input) = self.input_handler.read().await.as_ref() {
-            let reset_touch =
-                self.config.capture.labwc_virtual_output && self.config.input.enable_touch;
-            input.notify_disconnect(reset_touch).await;
+            input.notify_disconnect().await;
         }
     }
 
@@ -7955,11 +7949,6 @@ impl RdpServerDisplay for LamcoDisplayHandler {
                 _ => {
                     debug!("BitmapConverter locked by pipeline, will reset on next frame");
                 }
-            }
-
-            // Reset internal state for reconnection
-            if let Some(ref handler) = *self.input_handler.read().await {
-                handler.notify_reconnection().await;
             }
 
             // Connect-start clipboard reset — ONLY on a genuine reconnection.

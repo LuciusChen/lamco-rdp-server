@@ -102,20 +102,40 @@ const AINPUT_WHEEL_SCALE: i32 = 0x10000;
 // spans 15 logical pixels. Carry fractions smaller than wl_fixed_t
 // between samples so a slow gesture travels as far as a fast one.
 #[derive(Default)]
-struct ScrollRemainder {
+struct WlrScroll {
     x: i32,
     y: i32,
+    end: Option<tokio::time::Instant>,
 }
 
-impl ScrollRemainder {
-    fn sample(&mut self, x: i32, y: i32) -> (f64, f64) {
+impl WlrScroll {
+    fn sample(&mut self, x: i32, y: i32) -> Option<(f64, f64)> {
         fn axis(value: i32, remainder: &mut i32) -> f64 {
             const STEP: i64 = 2048; // 65536 * (120 / 15) / 256
             let sum = i64::from(value) + i64::from(*remainder);
             *remainder = (sum % STEP) as i32;
             (sum / STEP) as f64 / 256.0
         }
-        (axis(x, &mut self.x), -axis(y, &mut self.y))
+
+        // Only a real zero means axis_stop. An ordinary RDP wheel lacks
+        // that signal, so end the gesture after a quiet interval.
+        if x == 0 && y == 0 {
+            *self = Self::default();
+            return Some((0., 0.));
+        }
+        self.end = Some(tokio::time::Instant::now() + tokio::time::Duration::from_millis(100));
+        let delta = (axis(x, &mut self.x), -axis(y, &mut self.y));
+        (delta != (0., 0.)).then_some(delta)
+    }
+
+    async fn stop(&mut self, session: &dyn crate::session::SessionHandle) {
+        if std::mem::take(self).end.is_some()
+            && session.uses_wlr_pointer()
+            && session.is_session_valid()
+            && session.input_granted() != Some(false)
+        {
+            let _ = session.notify_pointer_axis(0., 0.).await;
+        }
     }
 }
 
@@ -355,7 +375,6 @@ fn map_iron_button(button: IronMouseButton) -> (MouseButton, i32) {
 pub enum InputEvent {
     /// Keyboard event from RDP client
     Keyboard(Arc<KeyBatch>),
-    ResetUnicode,
     /// Mouse event from RDP client
     Mouse(IronMouseEvent),
     /// MS-RDPEI touch frame from RDP client. Never coalesced or dropped:
@@ -363,9 +382,7 @@ pub enum InputEvent {
     /// whose loss would desync the per-contact state machine.
     Touch(TouchEventPdu),
     /// Close the current batch before taking input from the next client.
-    Disconnect {
-        reset_touch: bool,
-    },
+    Disconnect,
 }
 
 // Limit each run to the size of the input worker's initial batch.
@@ -434,7 +451,7 @@ enum KeyInput {
 
 // The wlr virtual keyboard counts each modifier down, even for auto-repeat.
 // Track successful injections separately from the scancode translator, which
-// also resets on display reactivation and never sees Unicode input.
+// never sees Unicode input or the Shift we synthesize for it.
 #[derive(Default)]
 struct HeldKeys {
     letters: BTreeSet<u32>,
@@ -537,6 +554,7 @@ fn queue_mouse(batch: &mut Vec<QueuedInput>, event: IronMouseEvent) {
 ///
 /// Receives keyboard and mouse events from RDP clients and injects them
 /// into the Wayland compositor via the Portal RemoteDesktop API.
+#[derive(Clone)]
 pub struct LamcoInputHandler {
     /// Session handle for input injection (abstraction over Portal/Mutter)
     session_handle: Arc<dyn crate::session::SessionHandle>,
@@ -603,8 +621,7 @@ impl LamcoInputHandler {
             let mut high_surrogate = None;
             let mut held = HeldKeys::default();
             let mut disconnecting = false;
-            let mut scroll = ScrollRemainder::default();
-            let mut scroll_end = None;
+            let mut scroll = WlrScroll::default();
             let mut last_flush = Instant::now();
             let batch_interval = tokio::time::Duration::from_millis(10);
 
@@ -652,15 +669,9 @@ impl LamcoInputHandler {
                     last_flush + batch_interval
                 };
                 tokio::select! {
-                    // RDP wheel input has no end event. The wlr backend
-                    // turns a zero vector into wl_pointer.axis_stop.
-                    () = tokio::time::sleep_until(scroll_end.unwrap_or_else(tokio::time::Instant::now)),
-                        if scroll_end.is_some() && !mouse_pending => {
-                        scroll_end = None;
-                        scroll = ScrollRemainder::default();
-                        if session_handle_clone.session_type() == crate::session::SessionType::PortalGeneric {
-                            let _ = session_handle_clone.notify_pointer_axis(0.0, 0.0).await;
-                        }
+                    () = tokio::time::sleep_until(scroll.end.unwrap_or_else(tokio::time::Instant::now)),
+                        if scroll.end.is_some() && !mouse_pending => {
+                        scroll.stop(session_handle_clone.as_ref()).await;
                     }
                     Some(event) = input_rx.recv(), if !disconnecting => {
                         // Whatever the client just did is about to change the screen:
@@ -676,7 +687,6 @@ impl LamcoInputHandler {
                                     }
                                 }
                             }
-                            InputEvent::ResetUnicode => high_surrogate = None,
                             InputEvent::Mouse(mouse) => {
                                 trace!("📥 Input queue: received mouse event");
                                 queue_mouse(&mut batch, mouse);
@@ -686,14 +696,9 @@ impl LamcoInputHandler {
                                 trace!("📥 Input queue: received touch frame");
                                 batch.push(QueuedInput::Touch(pdu));
                             }
-                            InputEvent::Disconnect { reset_touch } => {
+                            InputEvent::Disconnect => {
                                 disconnecting = true;
-                                high_surrogate = None;
                                 batch.retain(|event| !matches!(event, QueuedInput::Touch(_)));
-                                if reset_touch {
-                                    touch_clone.lock().await.reset();
-                                    let _ = session_handle_clone.reset_touch().await;
-                                }
                             }
                         }
                     }
@@ -704,25 +709,13 @@ impl LamcoInputHandler {
                         if disconnecting || !batch.is_empty() => {
                         let disconnected = std::mem::take(&mut disconnecting);
                         mouse_pending = false;
-                        // Discard a queued batch instead of attempting it against a
-                        // session the compositor has already torn down (PerConnection
-                        // backends re-establish per client; there's a window between
-                        // teardown and the next client's establish where input can
-                        // still be queued here).
-                        if !session_handle_clone.is_session_valid() {
-                            trace!("Input session invalid, discarding {} events", batch.len());
+                        // A detached or view-only desktop drops the batch, but
+                        // the local state still needs clearing on disconnect.
+                        let can_inject = session_handle_clone.is_session_valid()
+                            && session_handle_clone.input_granted() != Some(false);
+                        if !can_inject {
                             batch.clear();
                             held = HeldKeys::default();
-                            last_flush = Instant::now();
-                            continue;
-                        }
-                        // The desktop's permission has no input device: The portal would
-                        // refuse each of these, and each refusal was a warning.
-                        if session_handle_clone.input_granted() == Some(false) {
-                            held = HeldKeys::default();
-                            batch.clear();
-                            last_flush = Instant::now();
-                            continue;
                         }
 
                         let mut events = batch.drain(..).peekable();
@@ -739,11 +732,6 @@ impl LamcoInputHandler {
                                     ).await,
                                 ),
                                 QueuedInput::Mouse(mouse) => {
-                                    if matches!(mouse, IronMouseEvent::VerticalScroll { .. }
-                                        | IronMouseEvent::HorizontalScroll { .. } | IronMouseEvent::Scroll { .. })
-                                        && session_handle_clone.session_type() == crate::session::SessionType::PortalGeneric {
-                                        scroll_end = Some(tokio::time::Instant::now() + tokio::time::Duration::from_millis(100));
-                                    }
                                     let result = Self::handle_mouse_event_impl(
                                         &session_handle_clone, &mouse_clone, &coord_clone,
                                         mouse, &mut scroll, primary_stream.load(Ordering::Acquire)
@@ -782,7 +770,14 @@ impl LamcoInputHandler {
                         // A queued Ctrl+click must reach the compositor before
                         // Ctrl is released, even when the client exits at once.
                         if disconnected {
+                            high_surrogate = None;
                             keyboard_clone.lock().await.reset();
+                            *mouse_clone.lock().await = MouseHandler::new();
+                            touch_clone.lock().await.reset();
+                            if can_inject && let Err(e) = session_handle_clone.reset_touch().await {
+                                warn!("Could not clear active contacts: {e}");
+                            }
+                            scroll.stop(session_handle_clone.as_ref()).await;
                             for code in std::mem::take(&mut held).into_releases() {
                                 if let Err(e) = session_handle_clone.notify_keyboard_keycode(code as i32, false).await {
                                     warn!("Could not release a held key: {e}");
@@ -832,12 +827,8 @@ impl LamcoInputHandler {
         self.input_tx.clone()
     }
 
-    pub(super) async fn notify_disconnect(&self, reset_touch: bool) {
-        if self.session_handle.session_type() == crate::session::SessionType::PortalGeneric {
-            self.input_tx
-                .send(InputEvent::Disconnect { reset_touch })
-                .await;
-        }
+    pub(super) async fn notify_disconnect(&self) {
+        self.input_tx.send(InputEvent::Disconnect).await;
     }
 
     /// Activate the input subsystem (deferred EIS creation).
@@ -875,39 +866,6 @@ impl LamcoInputHandler {
     /// How the capture delivers the cursor, when the session knows.
     pub fn capture_cursor_mode(&self) -> Option<crate::session::strategy::CursorMode> {
         self.session_handle.capture_cursor_mode()
-    }
-
-    /// Notify input handler that client reconnected
-    ///
-    /// Resets internal state to handle new client connection.
-    /// Call this when reconnection is detected (e.g., display_updates channel recreated).
-    pub async fn notify_reconnection(&self) {
-        info!("🔄 Input handler: Client reconnected, resetting state");
-
-        // Reset in queue order, after any units still waiting from the old client.
-        self.input_tx.send(InputEvent::ResetUnicode).await;
-        {
-            let mut kbd = self.keyboard_handler.lock().await;
-            *kbd = KeyboardHandler::new();
-            debug!("Keyboard handler state reset");
-        }
-
-        {
-            let mut mouse = self.mouse_handler.lock().await;
-            *mouse = MouseHandler::new();
-            debug!("Mouse handler state reset");
-        }
-
-        {
-            let mut touch = self.touch_handler.lock().await;
-            if let Err(e) = self.session_handle.reset_touch().await {
-                warn!("Could not clear active contacts: {e}");
-            }
-            touch.reset();
-            debug!("Touch handler state reset");
-        }
-
-        info!("✅ Input handler ready for reconnected client");
     }
 
     /// The outputs input goes to, once the desktop session's capture is attached: Their pointer
@@ -1126,13 +1084,13 @@ impl LamcoInputHandler {
         mouse_handler: &Arc<Mutex<MouseHandler>>,
         coordinate_transformer: &Arc<Mutex<CoordinateTransformer>>,
         event: IronMouseEvent,
-        scroll: &mut ScrollRemainder,
+        scroll: &mut WlrScroll,
         stream_id: u32,
     ) -> Result<(), InputError> {
         let mut mouse = mouse_handler.lock().await;
         let mut transformer = coordinate_transformer.lock().await;
 
-        match event {
+        let (x, y) = match event {
             IronMouseEvent::Move { x, y } => {
                 trace!("Mouse move: x={}, y={}", x, y);
 
@@ -1156,6 +1114,7 @@ impl LamcoInputHandler {
                     stream_y,
                 )
                 .await?;
+                return Ok(());
             }
 
             IronMouseEvent::RelMove { x, y } => {
@@ -1181,6 +1140,7 @@ impl LamcoInputHandler {
                     stream_y,
                 )
                 .await?;
+                return Ok(());
             }
 
             IronMouseEvent::Button {
@@ -1247,6 +1207,7 @@ impl LamcoInputHandler {
                     .stage_pointer_button(evdev_code, pressed)
                     .await
                     .map_err(input_injection_err)?;
+                return Ok(());
             }
 
             IronMouseEvent::ButtonRel {
@@ -1299,68 +1260,38 @@ impl LamcoInputHandler {
                     .stage_pointer_button(evdev_code, pressed)
                     .await
                     .map_err(input_injection_err)?;
+                return Ok(());
             }
 
-            IronMouseEvent::VerticalScroll { value } => {
-                // RDP wheel is 120-units per notch. Forward as discrete detents:
-                // EIS strategies emit true scroll_discrete, others fall back to
-                // the continuous conversion in the trait default. Staged, not
-                // committed -- see the Button arm's comment above.
-                //
-                // RDP counts wheel-forward (scroll up) as positive, while libei,
-                // wl_pointer and the RemoteDesktop portal count scroll down as
-                // positive, so the vertical axis flips here, once, for every
-                // strategy. RDP's horizontal convention (positive = right)
-                // already matches theirs.
-                let dy = -i32::from(value);
-                trace!(value, dy, "RDP vertical wheel");
-                mouse.handle_scroll(0, dy)?;
-                session_handle
-                    .stage_pointer_axis_discrete(0, dy)
-                    .await
-                    .map_err(input_injection_err)?;
-            }
-
+            IronMouseEvent::VerticalScroll { value } => (0, i32::from(value) * AINPUT_WHEEL_SCALE),
             IronMouseEvent::HorizontalScroll { value } => {
-                let dx = i32::from(value);
-                trace!(value, dx, "RDP horizontal wheel");
-                mouse.handle_scroll(dx, 0)?;
-                session_handle
-                    .stage_pointer_axis_discrete(dx, 0)
-                    .await
-                    .map_err(input_injection_err)?;
+                (i32::from(value) * AINPUT_WHEEL_SCALE, 0)
             }
-
-            IronMouseEvent::Scroll { x, y } => {
-                // FreeRDP's AINPUT channel carries the wheel as RDP units in
-                // 16.16 fixed point (client/common/client.c); unscaled, one
-                // notch replays as 65536 detents. Same sign convention as the
-                // RDP wheel, so the vertical axis flips as above.
-                if session_handle.session_type() == crate::session::SessionType::PortalGeneric {
-                    let (dx, dy) = scroll.sample(x, y);
-                    if dx != 0.0 || dy != 0.0 {
-                        session_handle
-                            .stage_pointer_axis(dx, dy)
-                            .await
-                            .map_err(input_injection_err)?;
-                    }
-                    return Ok(());
-                }
-                let dx = x / AINPUT_WHEEL_SCALE;
-                let dy = -(y / AINPUT_WHEEL_SCALE);
-                trace!(x, y, dx, dy, "AINPUT wheel");
-                mouse.handle_scroll(dx, dy)?;
-                session_handle
-                    .stage_pointer_axis_discrete(dx, dy)
-                    .await
-                    .map_err(input_injection_err)?;
-            }
-
+            IronMouseEvent::Scroll { x, y } => (x, y),
             other => {
                 warn!("Unhandled mouse event variant: {:?}", other);
+                return Ok(());
             }
-        }
+        };
 
+        // AINPUT uses 16.16 wheel units. RDP's vertical direction is
+        // reversed from Wayland's. Preserve discrete steps on other devices.
+        if session_handle.uses_wlr_pointer() {
+            if let Some((dx, dy)) = scroll.sample(x, y) {
+                session_handle
+                    .stage_pointer_axis(dx, dy)
+                    .await
+                    .map_err(input_injection_err)?;
+            }
+        } else {
+            let dx = x / AINPUT_WHEEL_SCALE;
+            let dy = -(y / AINPUT_WHEEL_SCALE);
+            mouse.handle_scroll(dx, dy)?;
+            session_handle
+                .stage_pointer_axis_discrete(dx, dy)
+                .await
+                .map_err(input_injection_err)?;
+        }
         Ok(())
     }
 
@@ -1472,22 +1403,6 @@ impl RdpServerInputHandler for LamcoInputHandler {
             } else {
                 error!("Failed to queue mouse event for batching: {}", e);
             }
-        }
-    }
-}
-
-/// RdpServer needs ownership but we want to share state
-impl Clone for LamcoInputHandler {
-    fn clone(&self) -> Self {
-        Self {
-            session_handle: Arc::clone(&self.session_handle),
-            keyboard_handler: Arc::clone(&self.keyboard_handler),
-            mouse_handler: Arc::clone(&self.mouse_handler),
-            coordinate_transformer: Arc::clone(&self.coordinate_transformer),
-            touch_handler: Arc::clone(&self.touch_handler),
-            primary_stream_id: Arc::clone(&self.primary_stream_id),
-            input_tx: self.input_tx.clone(),
-            last_client_pointer: Arc::clone(&self.last_client_pointer),
         }
     }
 }
@@ -1666,9 +1581,7 @@ mod tests {
             .try_send(InputEvent::Mouse(IronMouseEvent::Move { x: 1, y: 1 }))
             .unwrap();
         sender.keyboard(UnicodePressed(2)).unwrap();
-        other
-            .send(InputEvent::Disconnect { reset_touch: false })
-            .await;
+        other.send(InputEvent::Disconnect).await;
         sender.keyboard(UnicodePressed(3)).unwrap();
         for expected in 1..=3 {
             let InputEvent::Keyboard(keys) = rx.try_recv().unwrap() else {
@@ -1677,7 +1590,7 @@ mod tests {
             assert!(matches!(keys.lock().as_slice(), [UnicodePressed(n)] if *n == expected));
             match expected {
                 1 => assert!(matches!(rx.try_recv(), Ok(InputEvent::Mouse(_)))),
-                2 => assert!(matches!(rx.try_recv(), Ok(InputEvent::Disconnect { .. }))),
+                2 => assert!(matches!(rx.try_recv(), Ok(InputEvent::Disconnect))),
                 _ => assert!(rx.is_empty()),
             }
         }
@@ -1778,18 +1691,28 @@ mod tests {
 
     #[test]
     fn fractional_scroll_conserves_distance_and_direction() {
-        let mut scroll = super::ScrollRemainder::default();
+        let mut scroll = super::WlrScroll::default();
         let mut distance = (0., 0.);
         for _ in 0..1024 {
-            let (dx, dy) = scroll.sample(512, -1024);
-            distance.0 += dx;
-            distance.1 += dy;
+            if let Some((dx, dy)) = scroll.sample(512, -1024) {
+                distance.0 += dx;
+                distance.1 += dy;
+            }
         }
         assert_eq!(distance, (1., 2.));
-        assert_eq!(scroll.sample(-120 << 16, 120 << 16), (-15., -15.));
-        assert_eq!(scroll.sample(1024, -1024), (0., 0.));
-        assert_eq!(scroll.sample(-1024, 1024), (0., 0.));
-        assert_eq!(scroll.sample(i32::MIN, i32::MIN), (-4096., 4096.));
+        assert_eq!(scroll.sample(-120 << 16, 120 << 16), Some((-15., -15.)));
+        assert_eq!(scroll.sample(i32::MIN, i32::MIN), Some((-4096., 4096.)));
+    }
+
+    #[test]
+    fn only_an_explicit_stop_ends_a_scroll_sample() {
+        let mut scroll = super::WlrScroll::default();
+        assert_eq!(scroll.sample(1024, -1024), None);
+        assert!(scroll.end.is_some());
+        assert_eq!(scroll.sample(0, 0), Some((0., 0.)));
+        assert!(scroll.end.is_none());
+        assert_eq!(scroll.sample(1024, -1024), None);
+        assert_eq!(scroll.sample(1024, -1024), Some((1. / 256., 1. / 256.)));
     }
 
     use super::{CoordinateTransformer, MonitorInfo, locate_on_output};

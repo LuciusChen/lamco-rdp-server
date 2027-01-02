@@ -51,7 +51,7 @@ use xdg_desktop_portal_generic::{
     services::{
         capture::{CapturePreference, create_capture_backend},
         clipboard::{ClipboardPreference, create_clipboard_backend},
-        input::{InputBackendConfig, create_input_backend},
+        input::{InputBackendConfig, InputProtocol, create_input_backend},
     },
     types::{CursorMode, DamageRect, DeviceTypes, SourceType},
     wayland::WaylandConnection,
@@ -366,7 +366,7 @@ impl SessionStrategy for PortalGenericStrategy {
                 let mut cfg = InputBackendConfig::from_env();
                 // Only override if env didn't explicitly set a preference
                 if virtual_output.is_some() || std::env::var("XDP_GENERIC_INPUT_PROTOCOL").is_err() {
-                    cfg.preferred = xdg_desktop_portal_generic::services::input::InputProtocol::WlrVirtualInput;
+                    cfg.preferred = InputProtocol::WlrVirtualInput;
                 }
                 cfg
             };
@@ -474,7 +474,7 @@ impl SessionStrategy for PortalGenericStrategy {
             // wlr-virtual-pointer, so the wlr backend comes up keyboard-only.
             // Inject the pointer at the kernel (/dev/uinput) as a trusted
             // application; fall back to keyboard-only if /dev/uinput is unusable.
-            let (uinput_pointer, pointer_backend) = if !protocols.wlr_virtual_pointer
+            let pointer = if !protocols.wlr_virtual_pointer
                 && protocols.zwp_virtual_keyboard
             {
                 match super::uinput_pointer::UinputPointer::new() {
@@ -482,25 +482,22 @@ impl SessionStrategy for PortalGenericStrategy {
                         info!(
                             "COSMIC-class compositor: pointer via /dev/uinput (no wlr-virtual-pointer)"
                         );
-                        (Some(Mutex::new(p)), "uinput")
+                        Pointer::Uinput(Mutex::new(p))
                     }
                     Err(e) => {
                         warn!("uinput pointer unavailable ({e:#}); session will be keyboard-only");
-                        (None, "none")
+                        Pointer::None
                     }
                 }
-            } else if protocols.wlr_virtual_pointer {
-                (None, "wlr-virtual-pointer")
             } else {
-                (None, "none")
+                Pointer::negotiated(protocols.wlr_virtual_pointer, input_backend.protocol_type())
             };
 
             let handle = PortalGenericSessionHandle {
                 session_id,
                 virtual_output,
                 input_backend: Arc::new(Mutex::new(input_backend)),
-                uinput_pointer,
-                pointer_backend,
+                pointer,
                 _capture_backend: Arc::new(Mutex::new(capture_backend)),
                 clipboard_backend: clipboard_backend.map(|cb| Arc::new(Mutex::new(cb))),
                 _pipewire_manager: pipewire_manager,
@@ -566,7 +563,13 @@ impl SessionHandle for PortalGenericSessionWithStop {
         let _ = self.health_reporter.set(reporter.clone());
 
         reporter.report(crate::health::HealthEvent::InputBackendSelected {
-            backend: self.handle.pointer_backend.to_string(),
+            backend: match &self.handle.pointer {
+                Pointer::Uinput(_) => "uinput",
+                Pointer::Wlr => "wlr-virtual-pointer",
+                Pointer::Eis => "eis",
+                Pointer::None => "none",
+            }
+            .into(),
         });
 
         // Spawn portal health bridge: PortalHealthEvent → server HealthEvent
@@ -824,6 +827,10 @@ impl SessionHandle for PortalGenericSessionWithStop {
         self.handle.session_type()
     }
 
+    fn uses_wlr_pointer(&self) -> bool {
+        matches!(self.handle.pointer, Pointer::Wlr)
+    }
+
     fn capture_cursor_mode(&self) -> Option<crate::session::strategy::CursorMode> {
         self.handle.capture_cursor_mode()
     }
@@ -910,6 +917,23 @@ impl SessionHandle for PortalGenericSessionWithStop {
     }
 }
 
+enum Pointer {
+    Uinput(Mutex<super::uinput_pointer::UinputPointer>),
+    Wlr,
+    Eis,
+    None,
+}
+
+impl Pointer {
+    fn negotiated(has_pointer: bool, protocol: InputProtocol) -> Self {
+        match protocol {
+            InputProtocol::WlrVirtualInput if has_pointer => Self::Wlr,
+            InputProtocol::Eis => Self::Eis,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Session handle for the embedded portal-generic backend.
 ///
 /// Bridges portal-generic's backend traits to the SessionHandle interface
@@ -918,15 +942,7 @@ pub struct PortalGenericSessionHandle {
     session_id: String,
     virtual_output: Option<Arc<VirtualOutput>>,
     input_backend: Arc<Mutex<Box<dyn InputBackend>>>,
-    /// Application-owned `/dev/uinput` pointer, used only on compositors that
-    /// expose a virtual keyboard but no `wlr-virtual-pointer` (COSMIC). When
-    /// present, pointer events route here instead of the (pointer-less) wlr
-    /// backend; keyboard always stays on `input_backend`.
-    uinput_pointer: Option<Mutex<super::uinput_pointer::UinputPointer>>,
-    /// Which pointer backend this session settled on ("uinput",
-    /// "wlr-virtual-pointer", or "none") -- reported once via
-    /// `HealthEvent::InputBackendSelected` when the health reporter attaches.
-    pointer_backend: &'static str,
+    pointer: Pointer,
     _capture_backend: Arc<Mutex<Box<dyn xdg_desktop_portal_generic::CaptureBackend>>>,
     clipboard_backend: Option<Arc<Mutex<Box<dyn xdg_desktop_portal_generic::ClipboardBackend>>>>,
     _pipewire_manager: Arc<PipeWireManager>,
@@ -1233,7 +1249,7 @@ impl SessionHandle for PortalGenericSessionHandle {
 
         // COSMIC: route to the kernel uinput pointer. Normalize to [0,1] within
         // the stream frame first (the device maps [0,1] onto its ABS range).
-        if let Some(ref uinput) = self.uinput_pointer {
+        if let Pointer::Uinput(uinput) = &self.pointer {
             let nx = if x_extent == 0 {
                 x
             } else {
@@ -1271,7 +1287,7 @@ impl SessionHandle for PortalGenericSessionHandle {
     }
 
     async fn notify_pointer_button(&self, button: i32, pressed: bool) -> Result<()> {
-        if let Some(ref uinput) = self.uinput_pointer {
+        if let Pointer::Uinput(uinput) = &self.pointer {
             return uinput
                 .lock()
                 .map_err(|e| anyhow::anyhow!("uinput pointer lock poisoned: {e}"))?
@@ -1300,7 +1316,7 @@ impl SessionHandle for PortalGenericSessionHandle {
     }
 
     async fn notify_pointer_axis(&self, dx: f64, dy: f64) -> Result<()> {
-        if let Some(ref uinput) = self.uinput_pointer {
+        if let Pointer::Uinput(uinput) = &self.pointer {
             return uinput
                 .lock()
                 .map_err(|e| anyhow::anyhow!("uinput pointer lock poisoned: {e}"))?
@@ -1337,6 +1353,20 @@ impl SessionHandle for PortalGenericSessionHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_wheel_requires_a_wlr_pointer() {
+        use InputProtocol::{Eis, WlrVirtualInput};
+        assert!(matches!(
+            Pointer::negotiated(false, WlrVirtualInput),
+            Pointer::None
+        ));
+        assert!(matches!(Pointer::negotiated(true, Eis), Pointer::Eis));
+        assert!(matches!(
+            Pointer::negotiated(true, WlrVirtualInput),
+            Pointer::Wlr
+        ));
+    }
 
     #[test]
     fn direct_damage_must_fit_the_buffer_in_full() {
