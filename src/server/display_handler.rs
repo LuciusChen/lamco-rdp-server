@@ -279,39 +279,37 @@ fn stalls_are_worth_a_warning(count: u32, slowest_ms: u64) -> bool {
 /// must keep reaching the monitor pipeline that was spawned for the old one.
 #[derive(Default)]
 struct FrameRoutes {
-    senders: std::sync::Mutex<std::collections::HashMap<u32, mpsc::Sender<VideoFrame>>>,
+    senders: parking_lot::Mutex<std::collections::HashMap<u32, async_channel::Sender<VideoFrame>>>,
 }
 
 impl FrameRoutes {
-    fn insert(&self, stream_id: u32, tx: mpsc::Sender<VideoFrame>) {
-        self.senders
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(stream_id, tx);
+    fn subscribe(&self, stream_id: u32) -> async_channel::Receiver<VideoFrame> {
+        let (tx, rx) = async_channel::bounded(16);
+        self.senders.lock().insert(stream_id, tx);
+        rx
     }
 
-    /// Returns false when no pipeline listens on the frame's stream.
-    fn route(&self, frame: VideoFrame) -> bool {
-        let senders = self
-            .senders
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn route(&self, frame: VideoFrame, direct: bool) -> bool {
+        let senders = self.senders.lock();
         let Some(tx) = senders.get(&frame.monitor_index) else {
             return false;
         };
-        // A full channel means that monitor's task is behind; drop rather
-        // than block the demux and starve every other monitor.
-        let _ = tx.try_send(frame);
-        true
+        // A direct frame replaces any older picture, even when this is
+        // the last change before idle. PipeWire also carries cursor deltas.
+        if direct {
+            tx.force_send(frame).is_ok()
+        } else {
+            !matches!(
+                tx.try_send(frame),
+                Err(async_channel::TrySendError::Closed(_))
+            )
+        }
     }
 
     /// Moves the pipeline listening on `old` to `new`. Returns false when
     /// nothing was routed from `old`.
     fn rekey(&self, old: u32, new: u32) -> bool {
-        let mut senders = self
-            .senders
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut senders = self.senders.lock();
         let Some(tx) = senders.remove(&old) else {
             return false;
         };
@@ -1450,8 +1448,7 @@ impl LamcoDisplayHandler {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
         for stream in streams.iter().skip(1) {
-            let (tx, rx) = mpsc::channel(16);
-            self.frame_routes.insert(stream.node_id, tx);
+            let rx = self.frame_routes.subscribe(stream.node_id);
             let handler = Arc::clone(self);
             let node_id = stream.node_id;
             tokio::spawn(async move {
@@ -3108,8 +3105,7 @@ impl LamcoDisplayHandler {
 
         let mut monitor_tasks = Vec::new();
         for stream in self.stream_info().iter() {
-            let (tx, rx) = mpsc::channel(16);
-            self.frame_routes.insert(stream.node_id, tx);
+            let rx = self.frame_routes.subscribe(stream.node_id);
             monitor_tasks.push((stream.node_id, rx));
         }
 
@@ -3150,7 +3146,10 @@ impl LamcoDisplayHandler {
                     match frame {
                         Some(frame) => {
                             let stream_id = frame.monitor_index;
-                            if !handler.frame_routes.route(into_bgr_order(frame)) {
+                            if !handler
+                                .frame_routes
+                                .route(into_bgr_order(frame), handler.direct_channel_mode())
+                            {
                                 trace!(stream_id, "Dropped frame from unrouted stream");
                             }
                         }
@@ -3187,7 +3186,7 @@ impl LamcoDisplayHandler {
     async fn run_monitor_pipeline(
         self: Arc<Self>,
         mut node_id: u32,
-        mut frame_rx: mpsc::Receiver<VideoFrame>,
+        frame_rx: async_channel::Receiver<VideoFrame>,
         primary: bool,
     ) {
         let handler = Arc::clone(&self);
@@ -4501,8 +4500,8 @@ impl LamcoDisplayHandler {
                 // Drop it here and let the None path handle the resulting gap.
                 let mut frame = pending_frame.take().or_else(|| frame_rx.try_recv().ok());
                 if handler.direct_channel_mode() {
-                    frame = frame
-                        .map(|first| latest_direct_frame(first, &mut frame_rx, last_avc_frame));
+                    frame =
+                        frame.map(|first| latest_direct_frame(first, &frame_rx, last_avc_frame));
                 }
                 // A compositor attaches the cursor bitmap only when the shape changes, and
                 // the frame it rides on may never reach process_cursor_update: Frames taken
@@ -5384,27 +5383,16 @@ impl LamcoDisplayHandler {
                         trace!("Re-offering held-back frame {}", cached.frame_id);
                         reoffered_paced = true;
                         cached.clone()
-                    } else if !client_waiting {
-                        // Nothing to send to anyone: park on the channel instead of
-                        // waking every 5 ms. A client connecting without a new frame
-                        // is still noticed within IDLE_FRAME_WAIT.
-                        match tokio::time::timeout(IDLE_FRAME_WAIT, frame_rx.recv()).await {
-                            Ok(Some(frame)) => pending_frame = Some(frame),
-                            Ok(None) => tokio::time::sleep(IDLE_FRAME_WAIT).await,
-                            Err(_) => {}
-                        }
-                        // The wait is not iteration work; keep it out of the
-                        // slow-iteration warning.
-                        last_iter_start = std::time::Instant::now();
-                        continue;
-                    } else if login_open && !paced_frame_pending {
-                        // A client on a still desktop: wait for the next frame instead of
-                        // waking every 5 ms, which was 200 wakeups a second with nothing
-                        // to do. A frame wakes this at once; the periodic refresh and
-                        // connection changes are seen within CLIENT_IDLE_WAIT.
-                        match tokio::time::timeout(CLIENT_IDLE_WAIT, frame_rx.recv()).await {
-                            Ok(Some(frame)) => pending_frame = Some(frame),
-                            Ok(None) => tokio::time::sleep(CLIENT_IDLE_WAIT).await,
+                    } else if !client_waiting || (login_open && !paced_frame_pending) {
+                        // Wake on a frame, or periodically to observe client and refresh changes.
+                        let wait = if client_waiting {
+                            CLIENT_IDLE_WAIT
+                        } else {
+                            IDLE_FRAME_WAIT
+                        };
+                        match tokio::time::timeout(wait, frame_rx.recv()).await {
+                            Ok(Ok(frame)) => pending_frame = Some(frame),
+                            Ok(Err(_)) => break,
                             Err(_) => {}
                         }
                         last_iter_start = std::time::Instant::now();
@@ -8355,7 +8343,7 @@ fn into_bgr_order(mut frame: VideoFrame) -> VideoFrame {
 /// updates and one-off cursor bitmaps, so leave its queue in order.
 fn latest_direct_frame(
     mut frame: VideoFrame,
-    rx: &mut mpsc::Receiver<VideoFrame>,
+    rx: &async_channel::Receiver<VideoFrame>,
     last_avc_frame: Option<u64>,
 ) -> VideoFrame {
     // Bound the work even if the producer refills the queue as we drain it.
@@ -8951,52 +8939,64 @@ mod tests {
 
     #[test]
     fn direct_capture_keeps_damage_only_for_consecutive_pictures() {
-        let (_tx, mut rx) = mpsc::channel(4);
-        let next = latest_direct_frame(direct_frame(4), &mut rx, Some(3));
+        let (_tx, rx) = async_channel::bounded(4);
+        let next = latest_direct_frame(direct_frame(4), &rx, Some(3));
         assert_eq!(next.damage_regions.len(), 1);
         for previous in [None, Some(2), Some(4)] {
-            let frame = latest_direct_frame(direct_frame(4), &mut rx, previous);
+            let frame = latest_direct_frame(direct_frame(4), &rx, previous);
             assert!(frame.damage_regions.is_empty());
         }
     }
 
     #[test]
-    fn a_queued_picture_supersedes_the_one_received_during_the_idle_wait() {
-        let (tx, mut rx) = mpsc::channel(4);
-        tx.try_send(direct_frame(3)).unwrap();
-        tx.try_send(direct_frame(4)).unwrap();
-
-        let frame = latest_direct_frame(direct_frame(2), &mut rx, Some(1));
-        assert_eq!(frame.frame_id, 4);
+    fn a_full_direct_queue_keeps_the_last_change_before_idle() {
+        let routes = FrameRoutes::default();
+        let rx = routes.subscribe(73);
+        for id in 1..=17 {
+            assert!(routes.route(direct_frame(id), true));
+        }
+        let frame = latest_direct_frame(direct_frame(0), &rx, Some(0));
+        assert_eq!(frame.frame_id, 17);
         assert!(frame.damage_regions.is_empty());
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn pipewire_keeps_queued_cursor_updates_in_order() {
+        let routes = FrameRoutes::default();
+        let rx = routes.subscribe(73);
+        for id in 1..=17 {
+            assert!(routes.route(direct_frame(id), false));
+        }
+        for id in 1..=16 {
+            assert_eq!(rx.try_recv().unwrap().frame_id, id);
+        }
         assert!(rx.is_empty());
     }
 
     #[test]
     fn frame_routes_follow_a_rebound_stream() {
         let routes = FrameRoutes::default();
-        let (tx, mut rx) = mpsc::channel(4);
-        routes.insert(73, tx);
+        let rx = routes.subscribe(73);
 
-        assert!(routes.route(frame_from(73)));
+        assert!(routes.route(frame_from(73), false));
         assert_eq!(rx.try_recv().unwrap().monitor_index, 73);
 
         // Re-established session: Mutter hands out a new node for the stream.
-        assert!(!routes.route(frame_from(67)));
+        assert!(!routes.route(frame_from(67), false));
         assert!(routes.rekey(73, 67));
-        assert!(routes.route(frame_from(67)));
+        assert!(routes.route(frame_from(67), false));
         assert_eq!(rx.try_recv().unwrap().monitor_index, 67);
-        assert!(!routes.route(frame_from(73)));
+        assert!(!routes.route(frame_from(73), false));
     }
 
     #[test]
     fn frame_routes_rekey_to_a_reused_node_id() {
         let routes = FrameRoutes::default();
-        let (tx, mut rx) = mpsc::channel(4);
-        routes.insert(59, tx);
+        let rx = routes.subscribe(59);
 
         assert!(routes.rekey(59, 59));
-        assert!(routes.route(frame_from(59)));
+        assert!(routes.route(frame_from(59), false));
         assert!(rx.try_recv().is_ok());
         assert!(!routes.rekey(73, 67));
     }

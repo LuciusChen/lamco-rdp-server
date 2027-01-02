@@ -247,6 +247,7 @@ zeroize = "1.7"
 # Memory management
 # -----------------------------------------------------------------------------
 memmap2 = "0.9"
+async-channel = "2.5"
 crossbeam-channel = "0.5"
 parking_lot = "0.13"
 

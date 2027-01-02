@@ -4050,6 +4050,7 @@ dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
  "ashpd",
+ "async-channel",
  "async-trait",
  "bitflags 2.13.2",
  "bytemuck",
