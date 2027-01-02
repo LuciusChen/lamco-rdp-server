@@ -825,6 +825,38 @@ pub struct LamcoDisplayHandler {
     wayland_observers: WaylandObservers,
 }
 
+// Detection advances the pixel reference even if nothing reaches the client.
+// AVC always sends a complete picture. Mixed mode compares each tile against
+// what it sent. Neither needs a growing list of deferred damage rectangles.
+#[derive(Clone, Copy, Default)]
+enum FrameRetry {
+    #[default]
+    Capture,
+    Governor,
+    Encoder,
+}
+
+impl FrameRetry {
+    fn decision(
+        self,
+        governor: &mut LatencyGovernor,
+        damage: f32,
+        refresh: bool,
+    ) -> Option<EncodingDecision> {
+        if refresh || matches!(self, Self::Encoder) {
+            Some(EncodingDecision::EncodeNow)
+        } else if damage == 0.0 && matches!(self, Self::Capture) {
+            None
+        } else {
+            Some(governor.should_encode_frame(damage))
+        }
+    }
+
+    fn mixed(plan: &crate::multicodec::FramePlan, h264_sent: bool) -> Option<Self> {
+        (!h264_sent && !plan.h264_regions.is_empty()).then_some(Self::Encoder)
+    }
+}
+
 /// Whether the EGFX flow controller is holding the encoder back until the
 /// client acknowledges what it already has.
 fn egfx_throttled(handler: &LamcoDisplayHandler) -> bool {
@@ -3526,19 +3558,9 @@ impl LamcoDisplayHandler {
         let mut seen_capture_generation = handler
             .capture_generation
             .load(std::sync::atomic::Ordering::Acquire);
-        // The newest captured picture was held back (pacing, the latency
-        // governor, backpressure, or an encoder skip) and has not reached the
-        // client. Mutter only sends frames on damage, so on a desktop that has
-        // gone still nothing else would ever carry it; it sits in cached_frame
-        // and is re-offered at the next open pacing slot.
-        let mut paced_frame_pending = false;
+        // Re-offer the latest picture even if capture goes quiet.
+        let mut pending: Option<FrameRetry> = None;
         let mut waiting_for_ack = false;
-        // Damage of a frame held back after detection. Pixel-diff moves its
-        // reference to every frame it examines, so when that frame is then
-        // held back (governor, backpressure, encoder skip) its re-offer
-        // diffs to nothing; without this a small change (a typed character,
-        // a login-screen update) was never sent while the screen stayed still.
-        let mut carried_damage: Vec<DamageRegion> = Vec::new();
 
         // === ORIENTATION SELF-CALIBRATION ===
         // Only engages when frame_transform is "auto" (the default) and
@@ -4353,7 +4375,7 @@ impl LamcoDisplayHandler {
                 pipeline_decisions::OutputSuppressionChange::Released => {
                     info!("Client asked for output again: Sending a full picture");
                     force_first_frame = true;
-                    paced_frame_pending = true;
+                    pending = Some(FrameRetry::Capture);
                 }
                 pipeline_decisions::OutputSuppressionChange::Unchanged => {}
             }
@@ -4577,10 +4599,9 @@ impl LamcoDisplayHandler {
 
             // A full ACK window can reopen between two pacing slots. Use
             // the slot we couldn't send in for the newest available frame.
-            let frame_due = |fps: &mut AdaptiveFpsController, sender: Option<&EgfxFrameSender>| {
-                let retry = waiting_for_ack && sender.is_some_and(|s| !s.is_backpressured());
-                fps.take_frame_or_retry(Instant::now(), retry)
-            };
+            let ack_ready = waiting_for_ack
+                && !egfx_throttled(&handler)
+                && egfx_sender.as_ref().is_some_and(|s| !s.is_backpressured());
             let mut frame = match frame {
                 Some(f) => {
                     // Input opens capture even when it was already running. Notice
@@ -4900,6 +4921,8 @@ impl LamcoDisplayHandler {
                         frame_drops.reset();
                         encode_failures = EncodeFailureRun::default();
                         frames_paced = 0;
+                        pending = None;
+                        waiting_for_ack = false;
                         egfx_frames_sent = 0;
                         idle_capture = pipeline_decisions::IdleCapture::default();
                         handler.frame_gate.open();
@@ -5180,7 +5203,8 @@ impl LamcoDisplayHandler {
                         frame_drops.reset();
                         encode_failures = EncodeFailureRun::default();
                         frames_paced = 0;
-                        paced_frame_pending = false;
+                        pending = None;
+                        waiting_for_ack = false;
                         egfx_frames_sent = 0;
                         video_encoder = None;
                         padded_frame = Vec::new();
@@ -5322,7 +5346,7 @@ impl LamcoDisplayHandler {
                     } else if let Some(cached) = replayable
                         && client_waiting
                         && !needs_init
-                        && !paced_frame_pending
+                        && pending.is_none()
                         && !output_suppression.holds_frames()
                         && cached_refresh_due(
                             &handler,
@@ -5345,18 +5369,16 @@ impl LamcoDisplayHandler {
                         replay
                     } else if let Some(cached) = replayable
                         && client_waiting
-                        && paced_frame_pending
+                        && pending.is_some()
                         && !needs_init
                         && !output_suppression.holds_frames()
-                        // Asked here rather than below: the gate spends its slot
-                        // when it says yes, and cloning a frame only to have it
-                        // paced out again would copy megabytes every millisecond.
-                        && frame_due(&mut adaptive_fps, egfx_sender.as_ref())
+                        // Spend the pacing slot only once per retry.
+                        && adaptive_fps.take_frame_or_retry(Instant::now(), ack_ready)
                     {
                         trace!("Re-offering held-back frame {}", cached.frame_id);
                         reoffered_paced = true;
                         cached.clone()
-                    } else if !client_waiting || (login_open && !paced_frame_pending) {
+                    } else if !client_waiting || (login_open && pending.is_none()) {
                         // Wake on a frame, or periodically to observe client and refresh changes.
                         let wait = if client_waiting {
                             CLIENT_IDLE_WAIT
@@ -5370,10 +5392,7 @@ impl LamcoDisplayHandler {
                         }
                         last_iter_start = std::time::Instant::now();
                         continue;
-                    } else if !login_open
-                        && !paced_frame_pending
-                        && !crate::login::gate().has_form()
-                    {
+                    } else if !login_open && pending.is_none() && !crate::login::gate().has_form() {
                         // A notice stands in for the desktop: It changes only when the desktop
                         // session moves on, so there are no keystrokes to keep up with.
                         tokio::time::sleep(CLIENT_IDLE_WAIT).await;
@@ -5400,10 +5419,10 @@ impl LamcoDisplayHandler {
             }
             let should_process = replayed_init
                 || reoffered_paced
-                || frame_due(&mut adaptive_fps, egfx_sender.as_ref());
+                || adaptive_fps.take_frame_or_retry(Instant::now(), ack_ready);
 
             if !should_process {
-                paced_frame_pending = true;
+                pending.get_or_insert(FrameRetry::Capture);
                 frames_paced += 1;
                 if frames_paced.is_multiple_of(30) {
                     let current_fps = adaptive_fps.current_fps();
@@ -5415,7 +5434,7 @@ impl LamcoDisplayHandler {
                 tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
                 continue;
             }
-            paced_frame_pending = false;
+            let retry = pending.take().unwrap_or_default();
             waiting_for_ack = false;
 
             // === ORIENTATION SELF-CALIBRATION ===
@@ -6375,21 +6394,8 @@ impl LamcoDisplayHandler {
 
                 // Try to send via EGFX H.264 if encoder is available
                 if let (Some(encoder), Some(sender)) = (&mut video_encoder, &egfx_sender) {
-                    // CLOSED-LOOP FLOW CONTROL (Layer 4 / GrdRdpGfxFrameController equivalent)
-                    // — see src/egfx/flow_controller.rs.
-                    //
-                    // Before encoding the next frame, ask the flow controller whether
-                    // we should pause. The controller engages throttling when unacked
-                    // frame count exceeds an RTT-adaptive threshold (avoiding client
-                    // decoder saturation that causes mstsc to give up under load).
-                    //
-                    // Throttle path: drop the frame at the encoder boundary, log
-                    // periodically so operators can see flow control engaged.
-                    // Break a stalled throttle: if the client has not acked
-                    // within frame_ack_timeout, the flow controller drops the
-                    // outstanding frames and resumes, and we force an IDR so
-                    // the decoder resyncs. Without this a client decode hiccup
-                    // (or a dropped ack) freezes the session permanently.
+                    // Revisit a stalled ACK window at the normal frame rate so
+                    // a lost acknowledgement can still trigger timeout recovery.
                     let ack_timeout =
                         std::time::Duration::from_millis(handler.config.egfx.frame_ack_timeout);
                     let (recovered_ms, throttle) = handler
@@ -6413,22 +6419,17 @@ impl LamcoDisplayHandler {
                                 .report(crate::health::HealthEvent::VideoAckStalled { stalled_ms });
                         }
                     }
-                    if throttle {
+                    // Both windows must be open before detection advances the
+                    // pixel reference or encoding advances the decoder state.
+                    if throttle || sender.is_backpressured() {
+                        waiting_for_ack = true;
+                        pending = Some(retry);
                         frames_dropped += 1;
-                        frame_drops.record(FrameDropReason::AckStallThrottle);
-                        if frames_dropped.is_multiple_of(60)
-                            && let Some(ref s) = handler.gfx_handler_state
-                            && let Ok(fc) = s.flow_controller.lock()
-                        {
-                            info!(
-                                unacked = fc.unacked_count(),
-                                activate_th = fc.activate_th(),
-                                avg_rtt_us = fc.avg_rtt().as_micros() as u64,
-                                state = ?fc.state(),
-                                "EGFX L4 flow controller: throttling encoder \
-                                 (waiting for client to drain unacked frames)"
-                            );
-                        }
+                        frame_drops.record(if throttle {
+                            FrameDropReason::AckStallThrottle
+                        } else {
+                            FrameDropReason::Backpressure
+                        });
                         continue;
                     }
 
@@ -6486,13 +6487,6 @@ impl LamcoDisplayHandler {
                         pixel_data
                     };
 
-                    // === DAMAGE DETECTION (Config-controlled) ===
-                    // Detect which regions changed since the last frame
-                    // Skip encoding entirely if nothing changed (huge bandwidth savings)
-                    //
-                    // CRITICAL: Bypass damage detection when:
-                    // 1. Periodic IDR is due (clear ghost artifacts)
-                    // 2. First frame after initialization (reconnecting clients need immediate display)
                     let periodic_idr_due = encoder.is_periodic_idr_due();
                     let force_full_frame = periodic_idr_due || force_first_frame;
                     let first_frame_forced = force_first_frame;
@@ -6509,17 +6503,10 @@ impl LamcoDisplayHandler {
                     let should_log_telemetry =
                         last_telemetry_log.elapsed() >= telemetry_log_interval;
 
-                    // Which source produced damage_regions this frame — logged
-                    // periodically below so activity-classification behavior can be
-                    // correlated with the Wayland damage protocol in use (compositor
-                    // hints differ in reported granularity between e.g. wlr-screencopy
-                    // and ext-image-copy-capture-v1; see adaptive_fps.rs module docs).
                     let mut damage_source = "forced";
-                    // Periodic pixel-diff cross-check against compositor-hint damage,
-                    // populated only on the same 60-frame cadence as the debug log below.
                     let mut compositor_vs_pixel_diff: Option<f32> = None;
 
-                    let mut damage_regions = if force_full_frame {
+                    let damage_regions = if force_full_frame {
                         // A gap after an IDR must compare against the IDR, even
                         // when the picture has reverted to its pre-IDR contents.
                         if handler.direct_channel_mode()
@@ -6627,10 +6614,9 @@ impl LamcoDisplayHandler {
                         vec![DamageRegion::full_frame(frame.width, frame.height)]
                     };
 
-                    if force_full_frame {
-                        carried_damage.clear();
-                    } else {
-                        damage_regions.append(&mut carried_damage);
+                    // A replay must not count this capture's hints a second time.
+                    if let Some(cached) = cached_frame.as_mut() {
+                        cached.damage_regions.clear();
                     }
 
                     let damage_ratio = pipeline_decisions::compute_damage_ratio(
@@ -6725,32 +6711,11 @@ impl LamcoDisplayHandler {
                     }) || encoder.aux_refresh_pending()
                         || (damage_regions.is_empty() && encoder.chroma_refresh_pending());
 
-                    // Bypass latency governor for forced frames (init IDR, periodic IDR).
-                    // The governor may skip based on timing, but forced frames MUST be sent
-                    // immediately -- the client has no display content without them.
-                    if !force_full_frame && !refresh_due {
-                        let encoding_decision = latency_governor.should_encode_frame(damage_ratio);
-                        match encoding_decision {
-                            EncodingDecision::Skip => {
-                                carried_damage = damage_regions;
-                                paced_frame_pending = true;
-                                frames_dropped += 1;
-                                frame_drops.record(FrameDropReason::GovernorSkip);
-                                continue;
-                            }
-                            EncodingDecision::WaitForMore => {
-                                carried_damage = damage_regions;
-                                paced_frame_pending = true;
-                                continue;
-                            }
-                            EncodingDecision::EncodeNow
-                            | EncodingDecision::EncodeKeepalive
-                            | EncodingDecision::EncodeBatch
-                            | EncodingDecision::EncodeTimeout => {}
-                        }
-                    }
-
-                    if damage_regions.is_empty() && !refresh_due {
+                    let Some(decision) = retry.decision(
+                        &mut latency_governor,
+                        damage_ratio,
+                        force_full_frame || refresh_due,
+                    ) else {
                         frames_skipped_damage += 1;
                         if frames_skipped_damage.is_multiple_of(100)
                             && let Some(ref detector) = damage_detector_opt
@@ -6761,6 +6726,14 @@ impl LamcoDisplayHandler {
                                 frames_skipped_damage,
                                 stats.bandwidth_reduction_percent()
                             );
+                        }
+                        continue;
+                    };
+                    if !decision.should_encode() {
+                        pending = Some(FrameRetry::Governor);
+                        if decision == EncodingDecision::Skip {
+                            frames_dropped += 1;
+                            frame_drops.record(FrameDropReason::GovernorSkip);
                         }
                         continue;
                     }
@@ -6912,30 +6885,6 @@ impl LamcoDisplayHandler {
                         }
                     }
 
-                    // Check backpressure BEFORE encoding, not just before
-                    // sending: encoding a frame advances the H.264 encoder's
-                    // own reference/prediction state regardless of whether
-                    // that frame is ever delivered. An encode-then-discard-
-                    // on-send-rejection ordering leaves the client's decoder
-                    // predicting against a reference picture it never
-                    // received, corrupting every subsequent P-frame until
-                    // the next periodic IDR happens to land — see
-                    // `EgfxFrameSender::is_backpressured`'s doc comment.
-                    if sender.is_backpressured() {
-                        waiting_for_ack = true;
-                        carried_damage = damage_regions;
-                        paced_frame_pending = true;
-                        frames_dropped += 1;
-                        frame_drops.record(FrameDropReason::Backpressure);
-                        if frames_dropped.is_multiple_of(30) {
-                            debug!(
-                                "EGFX send would be rejected (backpressure): client behind on FrameAcknowledge, skipping encode ({} frames dropped)",
-                                frames_dropped
-                            );
-                        }
-                        continue;
-                    }
-
                     if let Some(engine) = multicodec.as_mut() {
                         let now = std::time::Instant::now();
                         let rtt = multicodec_rtt(&handler);
@@ -6987,8 +6936,10 @@ impl LamcoDisplayHandler {
                                 Err(e) => encode_failures.failed(encoder.codec_name(), &e),
                             }
                         }
-                        if h264.is_none() && plan.lossless.is_empty() {
-                            paced_frame_pending = true;
+                        // Send any ClearCodec tiles now. The router will
+                        // plan only the still-missing tiles on the retry.
+                        pending = FrameRetry::mixed(&plan, h264.is_some());
+                        if pending.is_some() && plan.lossless.is_empty() {
                             frames_dropped += 1;
                             frame_drops.record(FrameDropReason::EncoderSkip);
                             continue;
@@ -7003,7 +6954,9 @@ impl LamcoDisplayHandler {
                         {
                             Ok(frame_id) => {
                                 engine.committed(&plan, h264.is_some(), now);
-                                last_avc_frame = Some(frame.frame_id);
+                                if pending.is_none() {
+                                    last_avc_frame = Some(frame.frame_id);
+                                }
                                 egfx_frames_sent += 1;
                                 if let Some(ref s) = handler.gfx_handler_state
                                     && let Ok(mut fc) = s.flow_controller.lock()
@@ -7019,6 +6972,7 @@ impl LamcoDisplayHandler {
                                     "Multicodec: mixed frame not sent ({e}); sending H.264 only for the rest of this connection"
                                 );
                                 encoder.request_idr();
+                                pending = Some(FrameRetry::Encoder);
                                 frames_dropped += 1;
                                 frame_drops.record(FrameDropReason::SendFailed);
                                 multicodec = None;
@@ -7120,7 +7074,7 @@ impl LamcoDisplayHandler {
                                     if encoder.aux_refresh_pending()
                                         || encoder.chroma_refresh_pending()
                                     {
-                                        paced_frame_pending = true;
+                                        pending = Some(FrameRetry::Capture);
                                     }
                                     if egfx_frames_sent.is_multiple_of(30) {
                                         let codec = encoder.codec_name();
@@ -7140,12 +7094,9 @@ impl LamcoDisplayHandler {
                                     continue; // Frame sent via EGFX, skip the bitmap path
                                 }
                                 Err(e) => {
-                                    // An encoded IDR that never reaches the client can't clear
-                                    // the artifacts it was meant to clear, and the periodic-IDR
-                                    // timer has already moved on (should_force_idr resets it at
-                                    // request time, not confirm time) — re-arm the request so
-                                    // the next successful send is still a keyframe.
-                                    if sent_keyframe {
+                                    // A rejected encode advanced the prediction chain
+                                    // without the client. Resync on the next send.
+                                    if sent_keyframe || matches!(e, SendError::Backpressure) {
                                         encoder.request_idr();
                                     }
 
@@ -7157,7 +7108,9 @@ impl LamcoDisplayHandler {
                                     // invisible to the operator. Other SendError variants
                                     // (NoSurface, EncodingFailed) are less expected and get WARN.
                                     match &e {
-                                        crate::server::egfx_sender::SendError::Backpressure => {
+                                        SendError::Backpressure => {
+                                            waiting_for_ack = true;
+                                            pending = Some(FrameRetry::Encoder);
                                             debug!(
                                                 "EGFX send rejected (backpressure): client behind on FrameAcknowledge, frame dropped"
                                             );
@@ -7168,8 +7121,7 @@ impl LamcoDisplayHandler {
                                         // clears client_active, so the check below can't see it yet.
                                         // The close is logged where it happens, and a stalled
                                         // client shows up through the health monitor.
-                                        crate::server::egfx_sender::SendError::NotReady
-                                        | crate::server::egfx_sender::SendError::ChannelClosed => {
+                                        SendError::NotReady | SendError::ChannelClosed => {
                                             debug!(
                                                 "EGFX channel closed under an encoded frame: {} - frame dropped",
                                                 e
@@ -7201,8 +7153,7 @@ impl LamcoDisplayHandler {
                         }
                         Ok(None) => {
                             trace!("H.264 encoder skipped frame");
-                            carried_damage = damage_regions.clone();
-                            paced_frame_pending = true;
+                            pending = Some(FrameRetry::Encoder);
                             frames_dropped += 1;
                             frame_drops.record(FrameDropReason::EncoderSkip);
                             continue;
@@ -8503,6 +8454,36 @@ mod tests {
             next.lossless[0].clearcodec[1],
             refresh.lossless[0].clearcodec[1].wrapping_add(1)
         );
+    }
+
+    #[test]
+    fn mixed_retry_only_sends_the_missing_picture() {
+        use crate::multicodec::MulticodecEngine;
+
+        let mut mixed = MulticodecEngine::new(Default::default(), 128, 64);
+        let mut pixels = vec![0; 128 * 64 * 4];
+        let start = Instant::now();
+        let first = mixed.plan(&pixels, 512, start, Duration::ZERO, false);
+        assert!(FrameRetry::mixed(&first, false).is_some());
+        mixed.committed(&first, true, start);
+
+        // One tile changes just as the other settles. Only ClearCodec arrives.
+        let now = start + Duration::from_millis(250);
+        pixels[0] = 255;
+        let plan = mixed.plan(&pixels, 512, now, Duration::ZERO, false);
+        assert_eq!(plan.lossless.len(), 1);
+        mixed.committed(&plan, false, now);
+        let retry = FrameRetry::mixed(&plan, false).expect("H.264 was skipped");
+        let mut governor = LatencyGovernor::new(LatencyMode::Interactive);
+        assert_eq!(
+            retry.decision(&mut governor, 0.0, false),
+            Some(EncodingDecision::EncodeNow)
+        );
+
+        let next = mixed.plan(&pixels, 512, now, Duration::ZERO, false);
+        assert_eq!(next.h264_regions, plan.h264_regions);
+        assert!(next.lossless.is_empty());
+        assert!(FrameRetry::mixed(&next, true).is_none());
     }
 
     #[tokio::test]
