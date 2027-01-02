@@ -73,6 +73,7 @@ use std::{
 
 use anyhow::Result;
 use bytes::Bytes;
+use ironrdp_displaycontrol::pdu::{DisplayControlCapabilities, MonitorLayoutEntry};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_server::{
     BitmapUpdate as IronBitmapUpdate, DesktopSize, DisplayContext, DisplayUpdate, GfxServerHandle,
@@ -168,34 +169,22 @@ pub enum CaptureSource {
     Direct(std::sync::mpsc::Receiver<lamco_pipewire::frame::RawFrameData>),
 }
 
-/// Client-initiated resize request
-///
-/// Sent from `request_layout()` (sync context) to the pipeline loop (async)
-/// via a bounded sync channel. The pipeline coalesces multiple requests
-/// and executes the resize sequence.
-///
-/// Carries one entry per monitor in the client's `DisplayControlMonitorLayout`
-/// request that maps to a real captured stream (`stream_info` index 0 is
-/// primary, matching `create_all_monitor_surfaces`'s convention). The real
-/// PipeWire stream destroy/recreate sequence below only exists for a single
-/// stream today, so only `monitors[0]` (primary) drives it; every entry
-/// (primary included) drives its matched output's mode (wlroots or KWin) when
-/// `resize_drives_output_mode` is enabled -- the physical resize a real
-/// multi-monitor client actually needs, and the only resize action at all in
-/// `direct_channel_mode` (portal-generic), which has no PipeWire stream to
-/// recreate in the first place.
+/// Changes to the captured outputs, primary first. Only the primary drives
+/// PipeWire stream recreation. A nested output applies size and scale together.
 struct ResizeRequest {
     monitors: Vec<MonitorResize>,
+    output_scale: Option<f64>,
 }
 
 impl ResizeRequest {
-    fn single(width: u16, height: u16) -> Self {
+    fn single(size: DesktopSize, output_scale: Option<f64>) -> Self {
         Self {
             monitors: vec![MonitorResize {
                 stream_index: 0,
-                width,
-                height,
+                width: size.width,
+                height: size.height,
             }],
+            output_scale,
         }
     }
 }
@@ -208,25 +197,26 @@ impl ResizeRequest {
 /// pending one. A bounded queue did the opposite when it filled: it kept the
 /// oldest requests and dropped the newest (bug 68).
 #[derive(Clone, Default)]
-struct ResizeSlot(Arc<std::sync::Mutex<Option<ResizeRequest>>>);
+struct ResizeSlot(Arc<parking_lot::Mutex<Option<ResizeRequest>>>);
 
 impl ResizeSlot {
-    /// Stores `request` as the pending one. Returns whether it replaced a
-    /// request the pipeline hadn't taken.
-    fn put(&self, request: ResizeRequest) -> bool {
-        let mut pending = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A new client must not inherit a previous client's pending layout.
+    fn start(&self, size: Option<DesktopSize>, scale: Option<f64>) {
+        *self.0.lock() = size.map(|size| ResizeRequest::single(size, scale));
+    }
+
+    fn put(&self, mut request: ResizeRequest) -> bool {
+        let mut pending = self.0.lock();
+        // An omitted scale leaves the client's last request in force, even
+        // if a rotation replaces it before the pipeline wakes.
+        if let Some(previous) = pending.as_ref() {
+            request.output_scale = request.output_scale.or(previous.output_scale);
+        }
         pending.replace(request).is_some()
     }
 
-    /// Takes the pending request, if any.
     fn take(&self) -> Option<ResizeRequest> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        self.0.lock().take()
     }
 }
 
@@ -726,12 +716,8 @@ pub struct LamcoDisplayHandler {
     /// Bitmap size offered before updates() identifies the connection.
     initial_size: Option<DesktopSize>,
 
-    /// Where request_layout() leaves the newest resize request. It never blocks:
-    /// IronRDP calls request_layout() on the connection's task.
-    resize_tx: ResizeSlot,
-
-    /// The pipeline's end of the same slot (taken by pipeline loop on first start)
-    resize_rx: Arc<std::sync::Mutex<Option<ResizeSlot>>>,
+    /// The primary pipeline consumes layouts for all presented monitors.
+    pending_layout: ResizeSlot,
 
     /// Whether a client is actively connected and consuming frames.
     /// Set true on new connection (in `updates()`), false on disconnect.
@@ -1240,10 +1226,6 @@ impl LamcoDisplayHandler {
 
         let gfx_server_handle = gfx_server_handle.unwrap_or_else(|| Arc::new(RwLock::new(None)));
 
-        // Client-initiated resize requests: the pipeline takes the newest one
-        let resize_tx = ResizeSlot::default();
-        let resize_rx = resize_tx.clone();
-
         debug!(
             "Display handler created with no capture yet: {}x{}, EGFX={}",
             initial_width,
@@ -1288,8 +1270,7 @@ impl LamcoDisplayHandler {
             input_handler: Arc::new(RwLock::new(None)),
             clipboard_manager: Arc::new(RwLock::new(None)),
             initial_size: None,
-            resize_tx,
-            resize_rx: Arc::new(std::sync::Mutex::new(Some(resize_rx))),
+            pending_layout: ResizeSlot::default(),
             client_active,
             connection_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             link_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1783,9 +1764,12 @@ impl LamcoDisplayHandler {
             }
             self.link_generation
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if let Some(size) = initial_size {
-                self.resize_tx
-                    .put(ResizeRequest::single(size.width, size.height));
+            if self.config.capture.labwc_virtual_output {
+                let percent = self
+                    .client_scale_request
+                    .swap(0, std::sync::atomic::Ordering::Relaxed);
+                self.pending_layout
+                    .start(initial_size, self.output_scale(percent));
             }
         }
         self.set_autodetect_rtt_handle(Arc::clone(&handles.rtt))
@@ -1872,6 +1856,28 @@ impl LamcoDisplayHandler {
     /// except a GNOME virtual monitor.
     pub fn compositor_scale(&self) -> Option<f64> {
         *self.compositor_scale.read()
+    }
+
+    /// IronRDP checks the dimensions. The advertised area limit is per monitor.
+    fn allowed_size(&self, monitor: &MonitorLayoutEntry) -> Option<DesktopSize> {
+        let (width, height) = monitor.dimensions();
+        let allowed = &self.config.display.allowed_resolutions;
+        if u64::from(width) * u64::from(height)
+            > DisplayControlCapabilities::single_monitor().max_monitor_area()
+            || (!allowed.is_empty() && !allowed.contains(&format!("{width}x{height}")))
+        {
+            debug!(width, height, "Requested resolution is not allowed");
+            return None;
+        }
+        Some(DesktopSize {
+            width: width as u16,
+            height: height as u16,
+        })
+    }
+
+    fn output_scale(&self, percent: u32) -> Option<f64> {
+        (self.config.display.dpi_aware && (100..=500).contains(&percent))
+            .then_some(f64::from(percent) / 100.0)
     }
 
     /// The scale a client has asked for, when `display.dpi_aware` is on. `updates`
@@ -3619,17 +3625,6 @@ impl LamcoDisplayHandler {
         let mut pts_interval_min_ms: f64 = f64::MAX;
         let mut pts_interval_max_ms: f64 = 0.0;
 
-        // Take the resize slot for this pipeline instance
-        let resize_rx = handler
-            .resize_rx
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
-
-        if resize_rx.is_some() {
-            info!("Pipeline acquired the resize slot for client-initiated resolution changes");
-        }
-
         // Per-iteration timing diagnostics. The heartbeat (every 1000
         // iterations) tells us throughput, but not WHERE time goes inside
         // each iteration. When the client connects and the loop slows to
@@ -3853,8 +3848,7 @@ impl LamcoDisplayHandler {
             }
 
             // === CLIENT-INITIATED RESIZE ===
-            // Take the pending resize request. The slot holds only the newest one.
-            if let Some(ref rx) = resize_rx {
+            if primary {
                 #[cfg(feature = "wayland")]
                 if handler
                     .wayland_observers
@@ -3927,13 +3921,20 @@ impl LamcoDisplayHandler {
                 pending_configuration.take_if(|config| !wayland_client::Proxy::is_alive(config));
                 #[cfg(feature = "wayland")]
                 let waiting = handler.config.capture.labwc_virtual_output
-                    && (!crate::login::gate().is_open()
+                    && (!handler
+                        .client_active
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        || !crate::login::gate().is_open()
                         || !handler.is_attached()
                         || handler.stream_heads().is_none()
                         || pending_configuration.is_some());
                 #[cfg(not(feature = "wayland"))]
                 let waiting = false;
-                let mut latest_resize = if waiting { None } else { rx.take() };
+                let mut latest_resize = if waiting {
+                    None
+                } else {
+                    handler.pending_layout.take()
+                };
 
                 // Mutter only reads the preferred scale when the stream's format
                 // is next negotiated, so applying one takes a recreate, at the
@@ -3943,23 +3944,10 @@ impl LamcoDisplayHandler {
                         .connection_generation
                         .load(std::sync::atomic::Ordering::SeqCst),
                 );
-                // Apply scale and size in a single output configuration, even
-                // when the client changes only its scale. Never scale a real head.
-                let mut output_scale = None;
-                if !waiting && let Some(percent) = handler.take_client_scale_request() {
-                    if handler.config.capture.labwc_virtual_output
-                        && handler.config.display.allow_resize
-                    {
-                        if (100..=500).contains(&percent) {
-                            output_scale = Some(f64::from(percent) / 100.0);
-                            let size = *handler.size.read().await;
-                            latest_resize.get_or_insert_with(|| {
-                                ResizeRequest::single(size.width, size.height)
-                            });
-                        }
-                    } else {
-                        client_scale.want(percent);
-                    }
+                if !handler.config.capture.labwc_virtual_output
+                    && let Some(percent) = handler.take_client_scale_request()
+                {
+                    client_scale.want(percent);
                 }
                 if client_scale.is_wanted() {
                     let size = *handler.size.read().await;
@@ -3972,13 +3960,7 @@ impl LamcoDisplayHandler {
                                     compositor_scale,
                                 ) =>
                         {
-                            latest_resize = Some(ResizeRequest {
-                                monitors: vec![MonitorResize {
-                                    stream_index: 0,
-                                    width: size.width,
-                                    height: size.height,
-                                }],
-                            });
+                            latest_resize = Some(ResizeRequest::single(size, None));
                         }
                         None if frames_sent > 0 && client_scale.first_notice_of_no_scale() => {
                             info!(
@@ -4006,7 +3988,7 @@ impl LamcoDisplayHandler {
                         name,
                         monitor.width.into(),
                         monitor.height.into(),
-                        output_scale,
+                        req.output_scale,
                     )
                 {
                     latest_resize = None;
@@ -4092,7 +4074,7 @@ impl LamcoDisplayHandler {
                                 i32::from(monitor.width),
                                 i32::from(monitor.height),
                                 self.config.capture.labwc_virtual_output.then_some(0),
-                                output_scale,
+                                req.output_scale,
                             ) {
                                 Ok(configuration) => {
                                     if self.config.capture.labwc_virtual_output {
@@ -4121,10 +4103,7 @@ impl LamcoDisplayHandler {
 
                     // The PipeWire stream destroy/recreate sequence below only
                     // exists for a single stream: scope it to the primary
-                    // monitor's requested size, matching what `resize_tx`
-                    // used to always mean before multi-monitor requests were
-                    // honored at all. Every monitor still got its output mode
-                    // driven above regardless.
+                    // monitor. Each output mode was handled above.
                     let Some(req) = req.monitors.iter().find(|m| m.stream_index == 0) else {
                         continue;
                     };
@@ -7839,19 +7818,17 @@ impl RdpServerDisplay for LamcoDisplayHandler {
     /// the size the client asked for (MS-RDPBCGR 2.2.1.3.2) and the login gate's notice is drawn
     /// at it. The desktop's own size follows with its first frame.
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
-        self.initial_size = None;
-        if self.config.capture.labwc_virtual_output && self.config.display.allow_resize {
-            let width = client_size.width & !1;
-            let height = client_size.height;
-            let allowed = &self.config.display.allowed_resolutions;
-            if (200..=8192).contains(&width)
-                && (200..=8192).contains(&height)
-                && u32::from(width) * u32::from(height) <= 3840 * 2400
-                && (allowed.is_empty() || allowed.contains(&format!("{width}x{height}")))
-            {
-                self.initial_size = Some(DesktopSize { width, height });
-            }
-        }
+        self.initial_size =
+            if self.config.capture.labwc_virtual_output && self.config.display.allow_resize {
+                MonitorLayoutEntry::new_primary(
+                    u32::from(client_size.width & !1),
+                    u32::from(client_size.height),
+                )
+                .ok()
+                .and_then(|monitor| self.allowed_size(&monitor))
+            } else {
+                None
+            };
         if !self.is_attached() {
             if client_size.width >= 200 && client_size.height >= 200 {
                 *self.size.write().await = client_size;
@@ -8020,159 +7997,78 @@ impl RdpServerDisplay for LamcoDisplayHandler {
         Ok(Box::new(DisplayUpdatesStream::new(receiver)))
     }
 
-    /// Handles a client-sent `DisplayControlMonitorLayout`.
-    ///
-    /// The server cannot create or remove real Wayland outputs on request --
-    /// `self.stream_info()` is fixed by what the compositor actually has -- so
-    /// a client entry only means something when it maps to a `stream_info`
-    /// index the session already captures. Entries are matched to
-    /// `stream_info` by position, primary first (`stream_info[0]` is always
-    /// primary, matching `create_all_monitor_surfaces`'s convention), then in
-    /// the client's own declaration order for the rest. Extra entries beyond
-    /// `stream_info.len()` are logged and dropped, not an error: a client
-    /// with more monitors than this session has real outputs for is a normal
-    /// (if unfulfillable) request, not a protocol violation.
+    /// Match the primary first, then the other monitors in declaration order.
+    /// A client cannot add outputs to an established connection.
     fn request_layout(&mut self, layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {
-        use ironrdp_displaycontrol::pdu::MonitorLayoutEntry;
-
-        let monitors = layout.monitors();
-        let (first_w, first_h) = monitors
-            .first()
-            .map_or((0, 0), MonitorLayoutEntry::dimensions);
-        debug!(
-            "Client requested layout change: {} monitor(s), first {first_w}x{first_h}",
-            monitors.len()
-        );
-
-        if monitors.is_empty() {
-            warn!("Empty monitor layout received, ignoring");
-            return;
-        }
-
-        // An admitted client can rotate while labwc is creating its output.
-        // The pipeline keeps the latest layout until the desktop is ready.
+        let nested = self.config.capture.labwc_virtual_output;
+        // A client can rotate before its private desktop is ready.
         let gate = crate::login::gate();
-        let ready = if self.config.capture.labwc_virtual_output {
+        let ready = if nested {
             gate.is_admitted()
         } else {
             gate.is_open()
         };
-        if !ready {
-            debug!("Ignoring resize request before login");
+        if !ready || !self.config.display.allow_resize {
             return;
         }
 
-        // Gate: config allow_resize (applies to the whole request)
-        if !self.config.display.allow_resize {
-            debug!(
-                "Dynamic resize disabled in config, ignoring {}-monitor request",
-                monitors.len()
-            );
-            return;
-        }
-
-        let mut ordered: Vec<&MonitorLayoutEntry> = Vec::with_capacity(monitors.len());
-        ordered.extend(monitors.iter().find(|m| m.is_primary()));
-        ordered.extend(monitors.iter().filter(|m| !m.is_primary()));
-
-        // A client moved to a monitor of another scale says so here. The factors
-        // come in validated, and the percent is only the stream's own: A virtual
-        // monitor session has the one stream.
-        if let Some(primary) = ordered.first()
-            && let Some(percent) = primary.desktop_scale_factor()
-            && primary.device_scale_factor().is_some()
-        {
-            self.client_scale_request
-                .store(percent, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        // The monitor count is fixed when a connection starts: changing it
-        // takes a new graphics reset and surfaces mid-session, a path that
-        // exists only for a connection's first setup. Entries past the
-        // presented outputs are dropped, whether the host has no more outputs
-        // or has more that this connection isn't presenting.
+        let monitors = layout.monitors();
         let presented = self.presented_count();
-        if ordered.len() > presented {
+        if monitors.len() > presented {
             warn!(
-                requested = ordered.len(),
-                presented,
-                available = self.stream_info().len(),
-                "Client layout names more monitors than this connection presents; extra \
-                 entries ignored (the monitor count is set when the connection starts, and \
-                 the server cannot create monitors on request)"
+                requested = monitors.len(),
+                presented, "Ignoring extra monitors in client layout"
             );
         }
-
-        // Per-monitor FactorA * FactorB budget (9,216,000 px) -- independent
-        // of monitor_count(), which scales the *total* advertised
-        // max_monitor_area (MaxNumMonitors * FactorA * FactorB) but doesn't
-        // change what any single monitor may individually claim.
-        let max_area: u64 = 3840 * 2400;
+        let ordered = monitors
+            .iter()
+            .find(|m| m.is_primary())
+            .into_iter()
+            .chain(monitors.iter().filter(|m| !m.is_primary()));
         let mut accepted = Vec::new();
-
-        for (stream_index, entry) in ordered.iter().enumerate().take(presented) {
-            let (raw_w, raw_h) = entry.dimensions();
-            let (w, h) = MonitorLayoutEntry::adjust_display_size(raw_w, raw_h);
-
-            let requested_area = u64::from(w) * u64::from(h);
-            if requested_area > max_area {
-                warn!(
-                    stream_index,
-                    "Requested area {w}x{h} = {requested_area} exceeds max {max_area} \
-                     pixels, skipping this monitor"
-                );
+        let mut output_scale = None;
+        for (stream_index, entry) in ordered.take(presented).enumerate() {
+            let Some(DesktopSize { width, height }) = self.allowed_size(entry) else {
                 continue;
-            }
+            };
 
-            let new_w = w as u16;
-            let new_h = h as u16;
-
-            if !self.config.display.allowed_resolutions.is_empty() {
-                let target = format!("{new_w}x{new_h}");
-                if !self.config.display.allowed_resolutions.contains(&target) {
-                    debug!(
-                        stream_index,
-                        "Resolution {new_w}x{new_h} not in allowed list, skipping this monitor"
-                    );
-                    continue;
+            // A refused mode must not change the scale. An accepted mode can
+            // change only the scale, even if the stream already has its size.
+            if stream_index == 0
+                && entry.device_scale_factor().is_some()
+                && let Some(percent) = entry.desktop_scale_factor()
+            {
+                if nested {
+                    output_scale = self.output_scale(percent);
+                } else {
+                    self.client_scale_request
+                        .store(percent, std::sync::atomic::Ordering::Relaxed);
                 }
             }
 
-            // For a virtual output this may be the placeholder or a frame
-            // from before a pending rotation. Compare the output mode later.
-            if !self.config.capture.labwc_virtual_output
+            // The virtual output may still be showing a placeholder or a
+            // previous rotation. Compare against the settled output later.
+            if !nested
                 && self
                     .stream_info()
                     .get(stream_index)
-                    .is_some_and(|stream| stream.size == (u32::from(new_w), u32::from(new_h)))
+                    .is_some_and(|stream| stream.size == (u32::from(width), u32::from(height)))
             {
-                debug!(
-                    stream_index,
-                    "Requested resolution matches current, skipping this monitor"
-                );
                 continue;
             }
-
             accepted.push(MonitorResize {
                 stream_index,
-                width: new_w,
-                height: new_h,
+                width,
+                height,
             });
         }
 
-        if accepted.is_empty() {
-            debug!("No monitor in this layout request needs a resize");
-            return;
-        }
-
-        info!(monitor_count = accepted.len(), "Resize request accepted");
-
-        // Leave it for the pipeline loop. This never blocks, and the newest
-        // request replaces one the pipeline hasn't taken yet.
-        if self.resize_tx.put(ResizeRequest { monitors: accepted }) {
-            debug!("Resize request replaced a pending one the pipeline hadn't taken");
-        } else {
-            debug!("Resize request left for the pipeline");
+        if !accepted.is_empty() {
+            let replaced = self.pending_layout.put(ResizeRequest {
+                monitors: accepted,
+                output_scale,
+            });
+            debug!(replaced, ?output_scale, "Resize request accepted");
         }
     }
 }
@@ -8221,8 +8117,7 @@ impl Clone for LamcoDisplayHandler {
             input_handler: Arc::clone(&self.input_handler), // Share input handler ref
             clipboard_manager: Arc::clone(&self.clipboard_manager), // Share clipboard manager ref
             initial_size: None,
-            resize_tx: self.resize_tx.clone(),
-            resize_rx: Arc::clone(&self.resize_rx),
+            pending_layout: self.pending_layout.clone(),
             client_active: Arc::clone(&self.client_active),
             connection_generation: Arc::clone(&self.connection_generation),
             link_generation: Arc::clone(&self.link_generation),
@@ -8524,13 +8419,7 @@ mod tests {
     use crate::video::{BitmapData, Rectangle};
 
     fn resize_to(width: u16) -> ResizeRequest {
-        ResizeRequest {
-            monitors: vec![MonitorResize {
-                stream_index: 0,
-                width,
-                height: 800,
-            }],
-        }
+        ResizeRequest::single(DesktopSize { width, height: 800 }, None)
     }
 
     /// One short stall is a hiccup (the 1.4.6 test desktops showed one of 51 to
@@ -8651,6 +8540,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn virtual_scale_travels_with_the_last_accepted_layout() {
+        use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let mut display = virtual_display();
+        let config = &mut Arc::make_mut(&mut display.config).display;
+        config.dpi_aware = true;
+        config.allowed_resolutions = vec!["1920x1080".into()];
+        let layout = |width, scale| {
+            DisplayControlMonitorLayout::new_single_primary_monitor(width, 1080, scale, None)
+                .unwrap()
+        };
+
+        display.client_scale_request.store(200, Relaxed);
+        display
+            .request_initial_size(DesktopSize {
+                width: 1921,
+                height: 1080,
+            })
+            .await;
+        display
+            .begin_activation(&AutoDetectHandles::default())
+            .await;
+        display.request_layout(layout(1920, None));
+        display.request_layout(layout(1280, Some(150)));
+        let pending = display.pending_layout.take().unwrap();
+        assert_eq!(pending.monitors[0].width, 1920);
+        assert_eq!(pending.output_scale, Some(2.0));
+        assert_eq!(display.client_scale_request.load(Relaxed), 0);
+
+        display.request_layout(layout(1920, Some(150)));
+        assert_eq!(
+            display.pending_layout.take().unwrap().output_scale,
+            Some(1.5)
+        );
+
+        display.request_layout(layout(1920, Some(200)));
+        display
+            .request_initial_size(DesktopSize {
+                width: 1280,
+                height: 1080,
+            })
+            .await;
+        display
+            .begin_activation(&AutoDetectHandles::default())
+            .await;
+        assert!(display.pending_layout.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn same_size_scale_can_be_applied_without_changing_mode() {
+        use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let mut display = virtual_display();
+        let config = Arc::make_mut(&mut display.config);
+        config.capture.labwc_virtual_output = false;
+        config.display.dpi_aware = true;
+        display.client_active.store(true, Relaxed);
+        let layout = DisplayControlMonitorLayout::new_single_primary_monitor;
+        display.request_layout(layout(4096, 2400, Some(200), None).unwrap());
+        assert_eq!(display.take_client_scale_request(), None);
+        display.request_layout(layout(1920, 1080, Some(150), None).unwrap());
+        assert_eq!(display.take_client_scale_request(), Some(150));
+        assert!(display.pending_layout.take().is_none());
+    }
+
+    #[tokio::test]
     async fn rotation_back_to_the_initial_size_replaces_a_pending_layout() {
         use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 
@@ -8669,13 +8626,13 @@ mod tests {
                 .expect("valid layout")
         };
         display.request_layout(layout(720, 1280));
-        let portrait = display.resize_tx.take().expect("portrait layout");
+        let portrait = display.pending_layout.take().expect("portrait layout");
         let target = &portrait.monitors[0];
         assert_eq!((target.width, target.height), (720, 1280));
 
-        display.resize_tx.put(portrait);
+        display.pending_layout.put(portrait);
         display.request_layout(layout(1280, 720));
-        let landscape = display.resize_tx.take().expect("landscape layout");
+        let landscape = display.pending_layout.take().expect("landscape layout");
         let target = &landscape.monitors[0];
         assert_eq!((target.width, target.height), (1280, 720));
     }
@@ -8697,7 +8654,7 @@ mod tests {
         display.attached.store(true, Ordering::Release);
         display.request_initial_size(previous).await;
         display.begin_activation(&link).await;
-        let pending = display.resize_tx.take().expect("initial size");
+        let pending = display.pending_layout.take().expect("initial size");
         assert_eq!(pending.monitors[0].width, requested.width);
 
         // A short-lived connection can end without a disconnect notification.
@@ -8705,7 +8662,7 @@ mod tests {
         display
             .begin_activation(&AutoDetectHandles::default())
             .await;
-        let pending = display.resize_tx.take().expect("new connection");
+        let pending = display.pending_layout.take().expect("new connection");
         assert_eq!(pending.monitors[0].width, previous.width);
     }
 
