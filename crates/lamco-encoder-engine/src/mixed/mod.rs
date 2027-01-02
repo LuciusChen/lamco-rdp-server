@@ -786,41 +786,35 @@ mod tests {
     }
 
     #[test]
-    fn refreshes_keep_unused_credit_for_the_next_batch() {
-        let mut e = engine();
-        e.set_refresh_fps(45);
-        let mut f = frame(0);
-        for pair in f.chunks_exact_mut(8) {
-            pair[0] = 255; // Make the full refresh larger than one batch.
+    fn refresh_batches_keep_unused_credit_for_the_next_update() {
+        for (kbps, fps, budget) in [(2000, 45, 64 * 1024), (2400, 3, 100_000)] {
+            let mut e = engine();
+            e.config.refresh_kbps = kbps;
+            e.set_refresh_fps(fps);
+            let mut f = frame(0);
+            for pair in f.chunks_exact_mut(8) {
+                pair[0] = 255; // Make the full refresh larger than one batch.
+            }
+            let mut t = Instant::now();
+            let first = e.plan(&f, W * 4, t, Duration::ZERO, false);
+            e.committed(&first, true, t);
+
+            // Allow a full interval of credit or at least 64 KiB. Only the
+            // last tile may cross that boundary.
+            t += Duration::from_secs(2);
+            let batch = e.plan(&f, W * 4, t, Duration::ZERO, false);
+            let bytes = batch.lossless_bytes();
+            assert!(bytes >= budget);
+            assert!(bytes - batch.lossless.last().unwrap().clearcodec.len() < budget);
+            e.committed(&batch, false, t);
+            assert!(e.refresh_due(t, Duration::ZERO));
+
+            // Without a refill, a fresh change still goes ahead of more refreshes.
+            paint(&mut f, 0, 0, 64, 64, 10);
+            let change = e.plan(&f, W * 4, t, Duration::ZERO, false);
+            assert!(!change.lossless[0].refresh);
+            assert!(change.lossless[1].refresh);
         }
-        let mut t = Instant::now();
-        let first = e.plan(&f, W * 4, t, Duration::ZERO, false);
-        e.committed(&first, true, t);
-
-        t += Duration::from_secs(2);
-        let batch = e.plan(&f, W * 4, t, Duration::ZERO, false);
-        let bytes = batch.lossless_bytes();
-        assert!(bytes >= 64 * 1024);
-        assert!(bytes - batch.lossless.last().unwrap().clearcodec.len() < 64 * 1024);
-        e.committed(&batch, false, t);
-        assert!(e.refresh_due(t, Duration::ZERO));
-
-        // No time for a refill. A new update goes first, followed by more
-        // of the settled tiles using the remaining credit.
-        paint(&mut f, 0, 0, 64, 64, 10);
-        let change = e.plan(&f, W * 4, t, Duration::ZERO, false);
-        assert!(!change.lossless[0].refresh);
-        assert!(change.lossless[1].refresh);
-    }
-
-    #[test]
-    fn the_batch_limit_keeps_up_with_the_idle_refresh_rate() {
-        let mut e = engine();
-        e.set_refresh_fps(1);
-        assert_eq!(e.refresh_batch_bytes, 250_000.0);
-        e.config.refresh_kbps = 10_000;
-        e.set_refresh_fps(5);
-        assert_eq!(e.refresh_batch_bytes, 250_000.0);
     }
 
     #[test]

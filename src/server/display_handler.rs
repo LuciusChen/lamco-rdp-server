@@ -851,9 +851,20 @@ impl FrameRetry {
             Some(governor.should_encode_frame(damage))
         }
     }
+}
 
-    fn mixed(plan: &crate::multicodec::FramePlan, h264_sent: bool) -> Option<Self> {
-        (!h264_sent && !plan.h264_regions.is_empty()).then_some(Self::Encoder)
+// Record the tiles that reached the client and keep any missing picture
+// pending even when capture goes idle before the next frame.
+fn finish_mixed_frame(
+    engine: &mut crate::multicodec::MulticodecEngine,
+    plan: &crate::multicodec::FramePlan,
+    h264_sent: bool,
+    now: Instant,
+    pending: &mut Option<FrameRetry>,
+) {
+    *pending = (!h264_sent && !plan.h264_regions.is_empty()).then_some(FrameRetry::Encoder);
+    if h264_sent || !plan.lossless.is_empty() {
+        engine.committed(plan, h264_sent, now);
     }
 }
 
@@ -6936,47 +6947,44 @@ impl LamcoDisplayHandler {
                                 Err(e) => encode_failures.failed(encoder.codec_name(), &e),
                             }
                         }
-                        // Send any ClearCodec tiles now. The router will
-                        // plan only the still-missing tiles on the retry.
-                        pending = FrameRetry::mixed(&plan, h264.is_some());
-                        if pending.is_some() && plan.lossless.is_empty() {
+                        if h264.is_none() && plan.lossless.is_empty() {
                             frames_dropped += 1;
                             frame_drops.record(FrameDropReason::EncoderSkip);
-                            continue;
+                        } else {
+                            let h264_part = h264
+                                .as_deref()
+                                .map(|data| (data, plan.h264_regions.as_slice()));
+                            match sender
+                                .send_mixed_frame(h264_part, &plan.lossless, timestamp_ms as u32)
+                                .await
+                            {
+                                Ok(frame_id) => {
+                                    egfx_frames_sent += 1;
+                                    if let Some(ref s) = handler.gfx_handler_state
+                                        && let Ok(mut fc) = s.flow_controller.lock()
+                                    {
+                                        fc.unack_frame(frame_id, 1);
+                                    }
+                                }
+                                Err(e) => {
+                                    // The ClearCodec tiles advanced a sequence number
+                                    // the client checks and never resynchronizes, so
+                                    // mixed frames cannot go on for this connection.
+                                    warn!(
+                                        "Multicodec: mixed frame not sent ({e}); sending H.264 only for the rest of this connection"
+                                    );
+                                    encoder.request_idr();
+                                    pending = Some(FrameRetry::Encoder);
+                                    frames_dropped += 1;
+                                    frame_drops.record(FrameDropReason::SendFailed);
+                                    multicodec = None;
+                                    continue;
+                                }
+                            }
                         }
-
-                        let h264_part = h264
-                            .as_deref()
-                            .map(|data| (data, plan.h264_regions.as_slice()));
-                        match sender
-                            .send_mixed_frame(h264_part, &plan.lossless, timestamp_ms as u32)
-                            .await
-                        {
-                            Ok(frame_id) => {
-                                engine.committed(&plan, h264.is_some(), now);
-                                if pending.is_none() {
-                                    last_avc_frame = Some(frame.frame_id);
-                                }
-                                egfx_frames_sent += 1;
-                                if let Some(ref s) = handler.gfx_handler_state
-                                    && let Ok(mut fc) = s.flow_controller.lock()
-                                {
-                                    fc.unack_frame(frame_id, 1);
-                                }
-                            }
-                            Err(e) => {
-                                // The ClearCodec tiles advanced a sequence number
-                                // the client checks and never resynchronizes, so
-                                // mixed frames cannot go on for this connection.
-                                warn!(
-                                    "Multicodec: mixed frame not sent ({e}); sending H.264 only for the rest of this connection"
-                                );
-                                encoder.request_idr();
-                                pending = Some(FrameRetry::Encoder);
-                                frames_dropped += 1;
-                                frame_drops.record(FrameDropReason::SendFailed);
-                                multicodec = None;
-                            }
+                        finish_mixed_frame(engine, &plan, h264.is_some(), now, &mut pending);
+                        if pending.is_none() {
+                            last_avc_frame = Some(frame.frame_id);
                         }
                         continue;
                     }
@@ -8353,6 +8361,7 @@ fn transpose(data: &[u8], width: u32, height: u32, stride: u32, bpp: u32) -> (Ve
 
 #[cfg(test)]
 mod tests {
+    use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
     use ironrdp_server::autodetect::AutoDetectHandles;
 
     use super::*;
@@ -8464,16 +8473,19 @@ mod tests {
         let mut pixels = vec![0; 128 * 64 * 4];
         let start = Instant::now();
         let first = mixed.plan(&pixels, 512, start, Duration::ZERO, false);
-        assert!(FrameRetry::mixed(&first, false).is_some());
-        mixed.committed(&first, true, start);
+        let mut pending = None;
+        finish_mixed_frame(&mut mixed, &first, false, start, &mut pending);
+        assert!(pending.is_some());
+        finish_mixed_frame(&mut mixed, &first, true, start, &mut pending);
+        assert!(pending.is_none());
 
         // One tile changes just as the other settles. Only ClearCodec arrives.
         let now = start + Duration::from_millis(250);
         pixels[0] = 255;
         let plan = mixed.plan(&pixels, 512, now, Duration::ZERO, false);
         assert_eq!(plan.lossless.len(), 1);
-        mixed.committed(&plan, false, now);
-        let retry = FrameRetry::mixed(&plan, false).expect("H.264 was skipped");
+        finish_mixed_frame(&mut mixed, &plan, false, now, &mut pending);
+        let retry = pending.expect("H.264 was skipped");
         let mut governor = LatencyGovernor::new(LatencyMode::Interactive);
         assert_eq!(
             retry.decision(&mut governor, 0.0, false),
@@ -8483,7 +8495,13 @@ mod tests {
         let next = mixed.plan(&pixels, 512, now, Duration::ZERO, false);
         assert_eq!(next.h264_regions, plan.h264_regions);
         assert!(next.lossless.is_empty());
-        assert!(FrameRetry::mixed(&next, true).is_none());
+        finish_mixed_frame(&mut mixed, &next, true, now, &mut pending);
+        assert!(pending.is_none());
+        assert!(
+            mixed
+                .plan(&pixels, 512, now, Duration::ZERO, false)
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -8509,59 +8527,50 @@ mod tests {
         assert!(cached_refresh_due(&display, None, true, later));
     }
 
+    async fn connect_at(display: &mut LamcoDisplayHandler, width: u16, height: u16) {
+        display
+            .request_initial_size(DesktopSize { width, height })
+            .await;
+        display
+            .begin_activation(&AutoDetectHandles::default())
+            .await;
+    }
+
+    fn layout(width: u32, height: u32, scale: Option<u32>) -> DisplayControlMonitorLayout {
+        DisplayControlMonitorLayout::new_single_primary_monitor(width, height, scale, None).unwrap()
+    }
+
     #[tokio::test]
     async fn virtual_scale_travels_with_the_last_accepted_layout() {
-        use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
         use std::sync::atomic::Ordering::Relaxed;
 
         let mut display = virtual_display();
         let config = &mut Arc::make_mut(&mut display.config).display;
         config.dpi_aware = true;
         config.allowed_resolutions = vec!["1920x1080".into()];
-        let layout = |width, scale| {
-            DisplayControlMonitorLayout::new_single_primary_monitor(width, 1080, scale, None)
-                .unwrap()
-        };
 
         display.client_scale_request.store(200, Relaxed);
-        display
-            .request_initial_size(DesktopSize {
-                width: 1921,
-                height: 1080,
-            })
-            .await;
-        display
-            .begin_activation(&AutoDetectHandles::default())
-            .await;
-        display.request_layout(layout(1920, None));
-        display.request_layout(layout(1280, Some(150)));
+        connect_at(&mut display, 1921, 1080).await;
+        display.request_layout(layout(1920, 1080, None));
+        display.request_layout(layout(1280, 1080, Some(150)));
         let pending = display.pending_layout.take().unwrap();
         assert_eq!(pending.monitors[0].width, 1920);
         assert_eq!(pending.output_scale, Some(2.0));
         assert_eq!(display.client_scale_request.load(Relaxed), 0);
 
-        display.request_layout(layout(1920, Some(150)));
+        display.request_layout(layout(1920, 1080, Some(150)));
         assert_eq!(
             display.pending_layout.take().unwrap().output_scale,
             Some(1.5)
         );
 
-        display.request_layout(layout(1920, Some(200)));
-        display
-            .request_initial_size(DesktopSize {
-                width: 1280,
-                height: 1080,
-            })
-            .await;
-        display
-            .begin_activation(&AutoDetectHandles::default())
-            .await;
+        display.request_layout(layout(1920, 1080, Some(200)));
+        connect_at(&mut display, 1280, 1080).await;
         assert!(display.pending_layout.take().is_none());
     }
 
     #[tokio::test]
     async fn same_size_scale_can_be_applied_without_changing_mode() {
-        use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
         use std::sync::atomic::Ordering::Relaxed;
 
         let mut display = virtual_display();
@@ -8569,39 +8578,24 @@ mod tests {
         config.capture.labwc_virtual_output = false;
         config.display.dpi_aware = true;
         display.client_active.store(true, Relaxed);
-        let layout = DisplayControlMonitorLayout::new_single_primary_monitor;
-        display.request_layout(layout(4096, 2400, Some(200), None).unwrap());
+        display.request_layout(layout(4096, 2400, Some(200)));
         assert_eq!(display.take_client_scale_request(), None);
-        display.request_layout(layout(1920, 1080, Some(150), None).unwrap());
+        display.request_layout(layout(1920, 1080, Some(150)));
         assert_eq!(display.take_client_scale_request(), Some(150));
         assert!(display.pending_layout.take().is_none());
     }
 
     #[tokio::test]
     async fn rotation_back_to_the_initial_size_replaces_a_pending_layout() {
-        use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
-
         let mut display = virtual_display();
-        display
-            .request_initial_size(DesktopSize {
-                width: 1280,
-                height: 720,
-            })
-            .await;
-        display
-            .begin_activation(&AutoDetectHandles::default())
-            .await;
-        let layout = |width, height| {
-            DisplayControlMonitorLayout::new_single_primary_monitor(width, height, None, None)
-                .expect("valid layout")
-        };
-        display.request_layout(layout(720, 1280));
+        connect_at(&mut display, 1280, 720).await;
+        display.request_layout(layout(720, 1280, None));
         let portrait = display.pending_layout.take().expect("portrait layout");
         let target = &portrait.monitors[0];
         assert_eq!((target.width, target.height), (720, 1280));
 
         display.pending_layout.put(portrait);
-        display.request_layout(layout(1280, 720));
+        display.request_layout(layout(1280, 720, None));
         let landscape = display.pending_layout.take().expect("landscape layout");
         let target = &landscape.monitors[0];
         assert_eq!((target.width, target.height), (1280, 720));
@@ -8628,10 +8622,7 @@ mod tests {
         assert_eq!(pending.monitors[0].width, requested.width);
 
         // A short-lived connection can end without a disconnect notification.
-        display.request_initial_size(previous).await;
-        display
-            .begin_activation(&AutoDetectHandles::default())
-            .await;
+        connect_at(&mut display, previous.width, previous.height).await;
         let pending = display.pending_layout.take().expect("new connection");
         assert_eq!(pending.monitors[0].width, previous.width);
     }
@@ -8744,38 +8735,27 @@ mod tests {
 
     #[test]
     fn the_compositor_is_asked_for_the_rate_the_pipeline_can_use() {
+        let rate = LamcoDisplayHandler::frame_rate_for;
         let mut config = crate::config::Config::default_config().unwrap();
-        assert_eq!(
-            LamcoDisplayHandler::frame_rate_for(&config, true).max_fps,
-            30
-        );
+        assert_eq!(rate(&config, true).max_fps, 30);
 
         config.performance.adaptive_fps.max_fps = 60;
-        assert_eq!(
-            LamcoDisplayHandler::frame_rate_for(&config, true).max_fps,
-            60
-        );
+        assert_eq!(rate(&config, true).max_fps, 60);
 
         config.video.target_fps = 15;
-        let fallback = LamcoDisplayHandler::frame_rate_for(&config, false);
+        let fallback = rate(&config, false);
         assert!(!fallback.enabled);
         assert_eq!(fallback.max_fps, 15);
 
         config.performance.adaptive_fps.enabled = false;
-        assert_eq!(
-            LamcoDisplayHandler::frame_rate_for(&config, true).max_fps,
-            15
-        );
+        assert_eq!(rate(&config, true).max_fps, 15);
         config.video.target_fps = 60;
         config.performance.adaptive_fps.max_fps = 30;
-        assert_eq!(
-            LamcoDisplayHandler::frame_rate_for(&config, true).max_fps,
-            60
-        );
+        assert_eq!(rate(&config, true).max_fps, 60);
 
         config.video.target_fps = 0;
-        let rate = LamcoDisplayHandler::frame_rate_for(&config, true);
-        assert_eq!((rate.min_fps, rate.max_fps), (1, 1));
+        let fallback = rate(&config, true);
+        assert_eq!((fallback.min_fps, fallback.max_fps), (1, 1));
     }
 
     #[tokio::test]
@@ -8879,23 +8859,25 @@ mod tests {
     fn a_full_direct_queue_keeps_the_last_change_before_idle() {
         let routes = FrameRoutes::default();
         let rx = routes.subscribe(73);
-        for id in 1..=17 {
+        let capacity = rx.capacity().unwrap() as u64;
+        for id in 1..=capacity + 1 {
             assert!(routes.route(direct_frame(id), true));
         }
         let frame = latest_direct_frame(direct_frame(0), &rx, Some(0));
-        assert_eq!(frame.frame_id, 17);
+        assert_eq!(frame.frame_id, capacity + 1);
         assert!(frame.damage_regions.is_empty());
         assert!(rx.is_empty());
     }
 
     #[test]
-    fn pipewire_keeps_queued_cursor_updates_in_order() {
+    fn a_full_pipewire_queue_preserves_the_earlier_frames_in_order() {
         let routes = FrameRoutes::default();
         let rx = routes.subscribe(73);
-        for id in 1..=17 {
+        let capacity = rx.capacity().unwrap() as u64;
+        for id in 1..=capacity + 1 {
             assert!(routes.route(direct_frame(id), false));
         }
-        for id in 1..=16 {
+        for id in 1..=capacity {
             assert_eq!(rx.try_recv().unwrap().frame_id, id);
         }
         assert!(rx.is_empty());

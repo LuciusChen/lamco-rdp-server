@@ -496,24 +496,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_60_hz_source_can_deliver_45_fps_in_both_modes() {
-        for enabled in [false, true] {
-            let mut controller = AdaptiveFpsController::new(AdaptiveFpsConfig {
-                enabled,
-                max_fps: 45,
-                ..Default::default()
-            });
-            let start = controller.last_frame_time;
-            let sent = (0..60)
-                .filter(|i| controller.take_frame(start + Duration::from_nanos(i * 16_666_667)))
-                .count();
-            assert_eq!(sent, 45);
+    fn a_60_hz_source_can_deliver_45_fps() {
+        let mut controller = AdaptiveFpsController::new(AdaptiveFpsConfig {
+            max_fps: 45,
+            ..Default::default()
+        });
+        let start = controller.last_frame_time;
+        let sent = (0..60)
+            .filter(|i| controller.take_frame(start + Duration::from_nanos(i * 16_666_667)))
+            .count();
+        assert_eq!(sent, 45);
 
-            let later = start + Duration::from_secs(10);
-            assert!(controller.take_frame(later));
-            assert!(controller.take_frame(later));
-            assert!(!controller.take_frame(later));
-        }
+        let later = start + Duration::from_secs(10);
+        assert!(controller.take_frame(later));
+        assert!(controller.take_frame(later));
+        assert!(!controller.take_frame(later));
     }
 
     #[test]

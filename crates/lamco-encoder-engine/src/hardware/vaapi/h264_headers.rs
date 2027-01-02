@@ -363,12 +363,16 @@ mod tests {
 
     #[test]
     fn vui_uses_two_ticks_per_frame() {
-        let mut bw = BitWriter::new();
-        write_vui_parameters(&mut bw, &ColorSpaceConfig::BT709_FULL, 45);
-        let (bytes, _) = bw.finish_unaligned();
-        // Timing follows the 32 bits of colour fields and two presence flags.
-        let bits = bit_string(&bytes);
-        assert_eq!(&bits[34..98], format!("{:032b}{:032b}", 1, 90));
+        for fps in [45, 60] {
+            let mut bw = BitWriter::new();
+            write_vui_parameters(&mut bw, &ColorSpaceConfig::BT709_FULL, fps);
+            let (bytes, _) = bw.finish_unaligned();
+            // timing_info_present_flag, num_units_in_tick and time_scale
+            assert_eq!(
+                &bit_string(&bytes)[33..98],
+                format!("1{:032b}{:032b}", 1, 2 * fps)
+            );
+        }
     }
 
     #[test]
