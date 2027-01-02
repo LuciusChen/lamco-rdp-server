@@ -7015,6 +7015,7 @@ impl LamcoDisplayHandler {
                     let parent_picture = self
                         .parent_frames
                         .as_ref()
+                        .filter(|_| transform_value == 0 && !self.config.display.hdr_tone_mapping)
                         .and_then(|frames| frames.picture(frame.pts));
                     #[cfg(feature = "portal-generic")]
                     let source = parent_picture.as_ref().map(|pic| &pic.desc);

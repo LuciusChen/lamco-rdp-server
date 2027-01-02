@@ -517,6 +517,7 @@ impl SessionStrategy for PortalGenericStrategy {
                 session_id,
                 virtual_output,
                 target_fps,
+                gpu_wake: Default::default(),
                 input_backend: Arc::new(Mutex::new(input_backend)),
                 uinput_pointer,
                 pointer_backend,
@@ -966,6 +967,7 @@ pub struct PortalGenericSessionHandle {
     /// compositor repaint (see `SessionHandle::prompt_repaint`).
     repaint_tx: std::sync::mpsc::Sender<xdg_desktop_portal_generic::wayland::CaptureCommand>,
     target_fps: Option<u32>,
+    gpu_wake: std::sync::OnceLock<Arc<std::sync::mpsc::SyncSender<()>>>,
     /// The wl_output global names of the captured outputs (the capture sources' ids).
     captured_outputs: Vec<u32>,
 }
@@ -1082,9 +1084,9 @@ impl SessionHandle for PortalGenericSessionHandle {
 
         if let Some(gpu) = self.virtual_output.as_ref().and_then(|v| v.gpu.as_ref()) {
             info!("Nested labwc: taking linear DMA-BUFs from the Wayland parent");
-            return PipeWireAccess::DirectChannel(
-                gpu.capture(self.target_fps.unwrap_or(60), self.captured_outputs[0]),
-            );
+            let (wake, rx) = gpu.capture(self.target_fps.unwrap_or(60), self.captured_outputs[0]);
+            let _ = self.gpu_wake.set(wake);
+            return PipeWireAccess::DirectChannel(rx);
         }
         // Bridge RawFrame (portal crate) -> RawFrameData (pipewire crate)
         let (tx, rx) = std::sync::mpsc::sync_channel(256);
@@ -1182,6 +1184,10 @@ impl SessionHandle for PortalGenericSessionHandle {
     }
 
     fn prompt_repaint(&self) {
+        if let Some(wake) = self.gpu_wake.get() {
+            let _ = wake.try_send(());
+            return;
+        }
         for &output_global_name in &self.captured_outputs {
             // The frame itself isn't wanted, only the compositor drawing one.
             let (reply, _discarded) = tokio::sync::oneshot::channel();

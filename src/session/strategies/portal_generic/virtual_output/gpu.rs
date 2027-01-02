@@ -1,7 +1,10 @@
 //! The only client is wlroots' Wayland backend. It requests a v3 linear
 //! buffer via create, one plane, and never uses an implicit modifier.
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, Weak,
+        mpsc::{SyncSender, sync_channel},
+    },
     time::Duration,
 };
 
@@ -23,6 +26,7 @@ pub(super) type Global = dmabuf::ZwpLinuxDmabufV1;
 #[derive(Clone, Default)]
 pub(crate) struct Frames {
     current: Arc<Mutex<Option<Arc<Picture>>>>,
+    wake: Arc<Mutex<Weak<SyncSender<()>>>>,
     mapped: Arc<Mutex<Option<Arc<Picture>>>>,
 }
 
@@ -57,6 +61,14 @@ impl Frames {
             buffer,
             pts: now.into(),
         }));
+        if let Some(wake) = self
+            .wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade()
+        {
+            let _ = wake.try_send(());
+        }
     }
     pub(crate) fn latest(&self) -> Option<Arc<Picture>> {
         self.current
@@ -193,26 +205,37 @@ impl Frames {
             .cloned()
     }
 
+    // The session owns the only strong wake handle. Dropping it stops the
+    // worker even if the compositor hasn't committed its first buffer.
     pub(crate) fn capture(
         &self,
         fps: u32,
         monitor: u32,
-    ) -> std::sync::mpsc::Receiver<lamco_pipewire::frame::RawFrameData> {
+    ) -> (
+        Arc<SyncSender<()>>,
+        std::sync::mpsc::Receiver<lamco_pipewire::frame::RawFrameData>,
+    ) {
         use std::time::Instant;
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (tx, rx) = sync_channel(1);
+        let (wake, pending) = sync_channel(1);
+        let wake = Arc::new(wake);
+        *self
+            .wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&wake);
+        let _ = wake.try_send(());
         let source = self.clone();
         std::thread::spawn(move || {
             let frame_time = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
-            let mut previous = None;
-            let mut last = Instant::now();
             let mut next = Instant::now();
-            loop {
+            while pending.recv().is_ok() {
                 std::thread::sleep(next.saturating_duration_since(Instant::now()));
-                next = Instant::now() + frame_time;
-                let Some(pic) = source.latest() else { continue };
-                if Some(pic.pts) == previous && last.elapsed() < Duration::from_millis(250) {
-                    continue;
+                // Collapse all intervening commits to the most recent picture.
+                if pending.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected) {
+                    break;
                 }
+                let Some(pic) = source.latest() else { continue };
+                next = Instant::now() + frame_time;
                 let pixels = match lamco_encoder_engine::map::read_linear(&pic.desc) {
                     Ok(p) => p,
                     Err(e) => {
@@ -226,8 +249,6 @@ impl Frames {
                 raw.stride = Some(pixels.stride);
                 raw.presentation_time = Some(pic.pts);
                 raw.monitor_index = Some(monitor);
-                previous = Some(pic.pts);
-                last = Instant::now();
                 *source
                     .mapped
                     .lock()
@@ -237,6 +258,25 @@ impl Frames {
                 }
             }
         });
-        rx
+        (wake, rx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Frames;
+    use std::{sync::mpsc::RecvTimeoutError, time::Duration};
+
+    #[test]
+    fn stopping_before_the_first_commit_wakes_the_worker() {
+        let frames = Frames::default();
+        for _ in 0..3 {
+            let (stop, rx) = frames.capture(45, 1);
+            drop(stop);
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(1)),
+                Err(RecvTimeoutError::Disconnected)
+            ));
+        }
     }
 }
