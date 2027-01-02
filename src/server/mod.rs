@@ -1391,6 +1391,7 @@ impl LamcoRdpServer {
                 type_filter,
                 rate_limit_ms: config.clipboard.rate_limit_ms,
                 kde_syncselection_hint: config.clipboard.kde_syncselection_hint,
+                file_transfer_mode: config.clipboard.file_transfer_mode.clone(),
                 pasted_files: config.clipboard.pasted_files,
                 pasted_file_hours: config.clipboard.pasted_file_hours,
                 ..ClipboardOrchestratorConfig::default()

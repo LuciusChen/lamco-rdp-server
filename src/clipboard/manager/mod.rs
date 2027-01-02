@@ -145,6 +145,9 @@ pub struct ClipboardOrchestratorConfig {
     /// Default: false (disabled)
     pub kde_syncselection_hint: bool,
 
+    /// How to receive files from the client (`clipboard.file_transfer_mode`).
+    pub file_transfer_mode: Option<String>,
+
     /// Where files pasted from the client are kept (`clipboard.pasted_files`).
     pub pasted_files: crate::config::PastedFileStorage,
 
@@ -162,6 +165,7 @@ impl Default for ClipboardOrchestratorConfig {
             loop_detection_window_ms: 500,
             rate_limit_ms: 200,            // Max 5 events/second
             kde_syncselection_hint: false, // Disabled by default
+            file_transfer_mode: None,
             pasted_files: crate::config::PastedFileStorage::Session,
             pasted_file_hours: crate::config::DEFAULT_PASTED_FILE_HOURS,
         }
@@ -758,7 +762,7 @@ impl ClipboardOrchestrator {
             // unprivileged FUSE mounts aren't supported, and the mount fails with EPERM.
             // Both sandboxes go straight to staging instead of warning on every start.
             let in_sandbox = crate::config::is_sandboxed();
-            let mode = FileTransferMode::select(in_sandbox, None);
+            let mode = FileTransferMode::select(in_sandbox, config.file_transfer_mode.as_deref());
 
             let backend: Box<dyn FileTransferBackend> = match mode {
                 FileTransferMode::Fuse => {
@@ -2249,6 +2253,23 @@ mod tests {
         let manager = ClipboardOrchestrator::new(config).await.unwrap();
 
         assert!(manager.event_tx.capacity() > 0);
+    }
+
+    #[tokio::test]
+    async fn explicit_staging_uses_eager_download() {
+        let config = ClipboardOrchestratorConfig {
+            file_transfer_mode: Some("staging".into()),
+            ..Default::default()
+        };
+        let mut manager = ClipboardOrchestrator::new(config).await.unwrap();
+        assert!(
+            manager
+                .file_transfer_backend
+                .read()
+                .await
+                .requires_eager_download()
+        );
+        manager.shutdown().await.unwrap();
     }
 
     #[tokio::test]

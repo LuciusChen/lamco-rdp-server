@@ -51,7 +51,7 @@ impl FileTransferMode {
         info!("  ─────────────────────────────────────────────────");
         info!("  File Transfer Mode Selection");
 
-        if let Some(override_str) = config_override {
+        if let Some(override_str) = config_override.filter(|s| !s.eq_ignore_ascii_case("auto")) {
             if let Some(mode) = Self::from_override_string(override_str) {
                 info!("  Mode: MANUAL OVERRIDE → {:?}", mode);
                 if in_flatpak && mode == Self::Fuse {
@@ -89,7 +89,6 @@ impl FileTransferMode {
 
     fn from_override_string(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
-            "auto" => None, // Let auto_select decide
             "fuse" => Some(Self::Fuse),
             "staging" => Some(Self::Staging),
             "portal" => Some(Self::Portal),
