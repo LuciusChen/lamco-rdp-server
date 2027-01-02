@@ -372,9 +372,14 @@ mod tests {
 
     #[test]
     fn disconnect_releases_all_contacts_before_the_next_client() -> anyhow::Result<()> {
-        let display = Display::<Parent>::new()?;
+        use std::{collections::BTreeSet, io::Read};
+        use wayland_client::protocol::wl_touch::{
+            EVT_DOWN_OPCODE as DOWN, EVT_FRAME_OPCODE as FRAME, EVT_UP_OPCODE as UP,
+        };
+
+        let mut display = Display::<Parent>::new()?;
         let mut handle = display.handle();
-        let (server, _peer) = UnixStream::pair()?;
+        let (server, mut peer) = UnixStream::pair()?;
         let client = handle.insert_client(server, Arc::new(()))?;
         let mut seat = Parent {
             surface: Some(client.create_resource::<_, _, Parent>(&handle, 1, ())?),
@@ -384,15 +389,35 @@ mod tests {
         for slot in 64..=128 {
             seat.input(Touch::Contact(slot, 200., 100.), 1);
         }
-        assert_eq!(seat.active.len(), 64);
-        assert!(!seat.active.contains(&128));
         seat.input(Touch::Up(64), 2);
         seat.input(Touch::Contact(128, 200., 100.), 3);
-        assert!(seat.active.contains(&128));
         seat.input(Touch::Reset, 4);
-        assert!(seat.active.is_empty());
         seat.input(Touch::Contact(128, 100., 200.), 5);
-        assert_eq!(seat.active.len(), 1);
+        display.backend().flush(Some(client.id()))?;
+
+        // Read the events seen by labwc. The Wayland header carries the byte
+        // length and opcode. A down includes a surface before the contact id.
+        peer.set_nonblocking(true)?;
+        let mut event = |opcode| -> std::io::Result<_> {
+            let mut header = [0u32; 2];
+            peer.read_exact(bytemuck::cast_slice_mut(&mut header))?;
+            assert_eq!(header[1] as u16, opcode);
+            let bytes = (header[1] >> 16) as usize;
+            let mut args = [0u32; 6];
+            peer.read_exact(&mut bytemuck::cast_slice_mut(&mut args)[..bytes - 8])?;
+            Ok(args)
+        };
+        for slot in 64..128 {
+            assert_eq!(event(DOWN)?[3], slot);
+        }
+        assert_eq!(event(UP)?[2], 64);
+        assert_eq!(event(DOWN)?[3], 128);
+        let mut held: BTreeSet<u32> = (65..=128).collect();
+        while !held.is_empty() {
+            assert!(held.remove(&event(UP)?[2]));
+        }
+        event(FRAME)?;
+        assert_eq!(event(DOWN)?[3], 128);
         Ok(())
     }
 

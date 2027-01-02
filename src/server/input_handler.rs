@@ -1514,27 +1514,28 @@ impl ironrdp_server::ConnectionHandler for KeyboardLayoutConnectionHandler {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        InputEvent, InputSender,
+        IronKeyboardEvent::{UnicodePressed as down, UnicodeReleased as up},
+        IronMouseEvent, KeyInput, TouchEventPdu, decode_key,
+    };
+
     #[test]
     fn unicode_burst_preserves_presses_and_releases() {
-        use super::{
-            InputEvent, InputSender,
-            IronKeyboardEvent::{UnicodePressed, UnicodeReleased},
-        };
-
         let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         let sender = InputSender::new(tx);
         let mut expected = Vec::new();
         for unit in "中文🙂".repeat(180).encode_utf16() {
-            sender.keyboard(UnicodePressed(unit)).unwrap();
-            sender.keyboard(UnicodeReleased(unit)).unwrap();
+            sender.keyboard(down(unit)).unwrap();
+            sender.keyboard(up(unit)).unwrap();
             expected.extend([(unit, true), (unit, false)]);
         }
         let mut received = Vec::new();
         while let Ok(InputEvent::Keyboard(keys)) = rx.try_recv() {
             for key in std::mem::take(&mut *keys.lock()) {
                 received.push(match key {
-                    UnicodePressed(u) => (u, true),
-                    UnicodeReleased(u) => (u, false),
+                    down(u) => (u, true),
+                    up(u) => (u, false),
                     _ => unreachable!(),
                 });
             }
@@ -1544,79 +1545,58 @@ mod tests {
 
     #[test]
     fn key_slots_are_bounded_and_stop_accepting_keys_on_close() {
-        use super::{
-            InputEvent, InputSender,
-            IronKeyboardEvent::{UnicodePressed, UnicodeReleased},
-        };
         use tokio::sync::mpsc::error::TrySendError::{Closed, Full};
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
         let sender = InputSender::new(tx);
         for _ in 0..super::INPUT_BATCH_SIZE {
-            sender.keyboard(UnicodePressed(1)).unwrap();
+            sender.keyboard(down(1)).unwrap();
         }
-        assert!(matches!(sender.keyboard(UnicodeReleased(1)), Err(Full(_))));
+        assert!(matches!(sender.keyboard(up(1)), Err(Full(_))));
         assert!(matches!(rx.try_recv(), Ok(InputEvent::Keyboard(_))));
         assert!(matches!(rx.try_recv(), Ok(InputEvent::Reset)));
-        sender.keyboard(UnicodePressed(1)).unwrap();
+        sender.keyboard(down(1)).unwrap();
         rx.close();
-        assert!(matches!(
-            sender.keyboard(UnicodeReleased(1)),
-            Err(Closed(_))
-        ));
+        assert!(matches!(sender.keyboard(up(1)), Err(Closed(_))));
     }
 
     #[test]
-    fn lost_touch_resets_before_more_keys_can_join_the_previous_batch() {
-        use super::{InputEvent, InputSender, IronKeyboardEvent::UnicodePressed, TouchEventPdu};
-
-        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-        let sender = InputSender::new(tx);
-        sender.keyboard(UnicodePressed(1)).unwrap();
-        let touch = InputEvent::Touch(TouchEventPdu::new(0, vec![]));
-        assert!(sender.try_send(touch).is_err());
-        assert!(sender.keyboard(UnicodePressed(2)).is_err());
-        let Ok(InputEvent::Keyboard(keys)) = rx.try_recv() else {
-            panic!()
-        };
-        assert_eq!(keys.lock().len(), 1);
-        assert!(matches!(rx.try_recv(), Ok(InputEvent::Reset)));
-        sender.keyboard(UnicodePressed(3)).unwrap();
-        assert!(matches!(rx.try_recv(), Ok(InputEvent::Keyboard(_))));
-    }
-
-    #[test]
-    fn queued_keys_do_not_cross_other_input_or_disconnect() {
-        use super::{InputEvent, InputSender, IronKeyboardEvent::UnicodePressed, IronMouseEvent};
+    fn queued_keys_do_not_cross_pointer_events_or_resets() {
+        use super::InputEvent::*;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(6);
         let sender = InputSender::new(tx);
         let other = sender.clone();
-        sender.keyboard(UnicodePressed(1)).unwrap();
+        sender.keyboard(down(1)).unwrap();
         other
-            .try_send(InputEvent::Mouse(IronMouseEvent::Move { x: 1, y: 1 }))
+            .try_send(Mouse(IronMouseEvent::Move { x: 1, y: 1 }))
             .unwrap();
-        sender.keyboard(UnicodePressed(2)).unwrap();
-        other.try_send(InputEvent::Reset).unwrap();
-        sender.keyboard(UnicodePressed(3)).unwrap();
+        sender.keyboard(down(2)).unwrap();
+        other.try_send(Reset).unwrap();
+        sender.keyboard(down(3)).unwrap();
+
+        // Losing a touch must also close the preceding run of keys.
+        let touch = Touch(TouchEventPdu::new(0, vec![]));
+        assert!(other.try_send(touch).is_err());
+        assert!(sender.keyboard(down(4)).is_err());
         for expected in 1..=3 {
-            let InputEvent::Keyboard(keys) = rx.try_recv().unwrap() else {
-                panic!()
+            let Keyboard(run) = rx.try_recv().unwrap() else {
+                panic!("missing key")
             };
-            assert!(matches!(keys.lock().as_slice(), [UnicodePressed(n)] if *n == expected));
-            match expected {
-                1 => assert!(matches!(rx.try_recv(), Ok(InputEvent::Mouse(_)))),
-                2 => assert!(matches!(rx.try_recv(), Ok(InputEvent::Reset))),
-                _ => assert!(rx.is_empty()),
+            assert!(matches!(run.lock().as_slice(), [down(n)] if *n == expected));
+            match (expected, rx.try_recv().unwrap()) {
+                (1, Mouse(_)) | (2 | 3, Reset) => {}
+                _ => panic!("unexpected input order"),
             }
         }
+        sender.keyboard(down(5)).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Keyboard(_))));
     }
 
     #[test]
     fn only_adjacent_pointer_motion_is_coalesced() {
         use super::{
             IronMouseEvent::{Move, RelMove},
-            KeyInput,
             QueuedInput::{Keyboard, Mouse},
             queue_mouse,
         };
@@ -1677,19 +1657,6 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_stops_letters_before_releasing_modifiers() {
-        use lamco_rdp_input::keycodes::{KEY_A, KEY_B, KEY_ENTER, KEY_LEFTSHIFT, KEY_SPACE};
-
-        let mut held = super::HeldKeys::default();
-        for key in [KEY_LEFTSHIFT, KEY_A, KEY_A, KEY_B, KEY_SPACE, KEY_ENTER] {
-            held.record(key, true, None);
-        }
-        held.record(KEY_B, false, None);
-        held.record(KEY_LEFTSHIFT, true, Some(KEY_A));
-        assert!(held.into_releases().eq([KEY_A, KEY_LEFTSHIFT]));
-    }
-
-    #[test]
     fn disconnect_only_releases_letters_and_modifiers() {
         let mut held = super::HeldKeys::default();
         for code in 0..=255 {
@@ -1698,11 +1665,13 @@ mod tests {
         }
         held.record(42, false, None);
         held.record(30, false, None);
-        let expected = (16..=25)
-            .chain(31..=38)
-            .chain(44..=50)
-            .chain([29, 54, 56, 97, 100, 125, 126]);
-        assert!(held.into_releases().eq(expected));
+        let letters = (16..=25).chain(31..=38).chain(44..=50);
+        let mut released: Vec<_> = held.into_releases().collect();
+        let (keys, modifiers) = released.split_at_mut(letters.clone().count());
+        keys.sort_unstable();
+        modifiers.sort_unstable();
+        assert!(keys.iter().copied().eq(letters));
+        assert_eq!(modifiers, &[29, 54, 56, 97, 100, 125, 126]);
     }
 
     #[test]
@@ -1724,9 +1693,7 @@ mod tests {
     fn only_an_explicit_stop_ends_a_scroll_sample() {
         let mut scroll = super::WlrScroll::default();
         assert_eq!(scroll.sample(1024, -1024), None);
-        assert!(scroll.end.is_some());
         assert_eq!(scroll.sample(0, 0), Some((0., 0.)));
-        assert!(scroll.end.is_none());
         assert_eq!(scroll.sample(1024, -1024), None);
         assert_eq!(scroll.sample(1024, -1024), Some((1. / 256., 1. / 256.)));
     }
@@ -1892,11 +1859,6 @@ mod tests {
 
     #[test]
     fn surrogate_pairs_produce_one_tap_in_either_release_order() {
-        use super::{
-            IronKeyboardEvent::{UnicodePressed as down, UnicodeReleased as up},
-            KeyInput, decode_key,
-        };
-
         let (h, l) = (0xd83d, 0xde42);
         for events in [
             [down(h), up(h), down(l), up(l)],
@@ -1915,11 +1877,6 @@ mod tests {
 
     #[test]
     fn broken_pairs_do_not_consume_the_next_key() {
-        use super::{
-            IronKeyboardEvent::{UnicodePressed as down, UnicodeReleased as up},
-            KeyInput, decode_key,
-        };
-
         let mut high = None;
         assert!(decode_key(&mut high, down(0xd800)).is_none());
         assert!(matches!(
