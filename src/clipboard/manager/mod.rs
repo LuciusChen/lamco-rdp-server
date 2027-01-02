@@ -40,6 +40,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::clipboard::{
     error::{ClipboardError, Result},
+    file_transfer::{
+        fuse_backend::FuseFileTransfer, retention::PasteStore, strategy::FileTransferMode,
+    },
     provider::OwnerChangeOrigin,
     sync::{PortalSyncDecision, SyncManager},
 };
@@ -153,6 +156,23 @@ pub struct ClipboardOrchestratorConfig {
 
     /// Hours a pasted file is kept (`clipboard.pasted_file_hours`).
     pub pasted_file_hours: u32,
+}
+
+impl ClipboardOrchestratorConfig {
+    fn fuse_backend(
+        &self,
+        in_sandbox: bool,
+        store: Option<&PasteStore>,
+    ) -> Option<FuseFileTransfer> {
+        match FileTransferMode::select(in_sandbox, self.file_transfer_mode.as_deref()) {
+            FileTransferMode::Fuse => Some(
+                store
+                    .cloned()
+                    .map_or_else(FuseFileTransfer::new, FuseFileTransfer::with_store),
+            ),
+            FileTransferMode::Staging | FileTransferMode::Portal => None,
+        }
+    }
 }
 
 impl Default for ClipboardOrchestratorConfig {
@@ -730,10 +750,7 @@ impl ClipboardOrchestrator {
         // File transfer backend: select based on deployment mode and config. Pasted files go to the
         // server's own folders (retention::PasteStore), kept for the configured time and storage.
         // Only when no such folder exists does staging fall back to ~/Downloads, keeping everything.
-        let paste_store = crate::clipboard::file_transfer::retention::PasteStore::for_install(
-            config.pasted_files,
-            config.pasted_file_hours,
-        );
+        let paste_store = PasteStore::for_install(config.pasted_files, config.pasted_file_hours);
         if paste_store.is_none() {
             warn!(
                 "No folder for pasted files ({} storage); pasted files go to ~/Downloads and are kept",
@@ -754,35 +771,23 @@ impl ClipboardOrchestrator {
         };
 
         let file_transfer_backend = {
-            use crate::clipboard::file_transfer::{
-                FileTransferBackend, fuse_backend::FuseFileTransfer, strategy::FileTransferMode,
-            };
+            use crate::clipboard::file_transfer::FileTransferBackend;
 
-            // A Snap can't mount FUSE either: snapd's fuse-support interface states that
-            // unprivileged FUSE mounts aren't supported, and the mount fails with EPERM.
-            // Both sandboxes go straight to staging instead of warning on every start.
-            let in_sandbox = crate::config::is_sandboxed();
-            let mode = FileTransferMode::select(in_sandbox, config.file_transfer_mode.as_deref());
-
-            let backend: Box<dyn FileTransferBackend> = match mode {
-                FileTransferMode::Fuse => {
-                    let mut fuse = paste_store
-                        .clone()
-                        .map_or_else(FuseFileTransfer::new, FuseFileTransfer::with_store);
-                    match fuse.initialize().await {
-                        Ok(()) => {
-                            info!("File transfer backend: FUSE on-demand");
-                            Box::new(fuse)
-                        }
-                        Err(e) => {
-                            warn!("FUSE init failed ({}), falling back to staging", e);
-                            let mut staging = new_staging(download_dir.clone());
-                            let _ = staging.initialize().await;
-                            Box::new(staging)
-                        }
+            let fuse = config.fuse_backend(crate::config::is_sandboxed(), paste_store.as_ref());
+            let backend: Box<dyn FileTransferBackend> = match fuse {
+                Some(mut fuse) => match fuse.initialize().await {
+                    Ok(()) => {
+                        info!("File transfer backend: FUSE on-demand");
+                        Box::new(fuse)
                     }
-                }
-                FileTransferMode::Staging | FileTransferMode::Portal => {
+                    Err(e) => {
+                        warn!("FUSE init failed ({}), falling back to staging", e);
+                        let mut staging = new_staging(download_dir.clone());
+                        let _ = staging.initialize().await;
+                        Box::new(staging)
+                    }
+                },
+                None => {
                     let mut staging = new_staging(download_dir.clone());
                     if let Err(e) = staging.initialize().await {
                         warn!("Staging init failed: {:?}", e);
@@ -2255,21 +2260,12 @@ mod tests {
         assert!(manager.event_tx.capacity() > 0);
     }
 
-    #[tokio::test]
-    async fn explicit_staging_uses_eager_download() {
-        let config = ClipboardOrchestratorConfig {
-            file_transfer_mode: Some("staging".into()),
-            ..Default::default()
-        };
-        let mut manager = ClipboardOrchestrator::new(config).await.unwrap();
-        assert!(
-            manager
-                .file_transfer_backend
-                .read()
-                .await
-                .requires_eager_download()
-        );
-        manager.shutdown().await.unwrap();
+    #[test]
+    fn explicit_staging_skips_fuse_on_native_installs() {
+        let mut config = ClipboardOrchestratorConfig::default();
+        assert!(config.fuse_backend(false, None).is_some());
+        config.file_transfer_mode = Some("staging".into());
+        assert!(config.fuse_backend(false, None).is_none());
     }
 
     #[tokio::test]
